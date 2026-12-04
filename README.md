@@ -1,5 +1,7 @@
 # Imugi Add-ons
 
+**English** | [ภาษาไทย](README.th.md)
+
 Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub).
 
 ## Included Add-ons
@@ -10,7 +12,7 @@ Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/
 
 ## Imugi Toolkit Tools
 
-All workbench actions run inside the **Imugi Hub Workbench** UI with live file status (`origin.json`, `delta_queue.jsonl`, `translation_master.json`), and `build-patch` powers staged commits for `package_driver: "addon"` instances (including native YooAsset 2.3.1 CRC32-preserving patching):
+All workbench actions run inside the **Imugi Hub Workbench** UI with live file status (`origin.json`, `delta_queue.jsonl`, `translation_master.json`), and `build-patch` powers staged commits for `package_driver: "addon"` instances (including native YooAsset 2.3.1 CRC32-preserving patching and cross-build overlay conversion):
 
 | Step / Tool | Description |
 | :--- | :--- |
@@ -29,6 +31,7 @@ Source code for each add-on lives directly under `<addon-id>/`. Packaged `.imugi
 ```text
 imugi-addons/
 ├── README.md
+├── README.th.md
 ├── SPEC.md
 ├── addons_catalog.json
 └── <addon-id>/
@@ -37,7 +40,7 @@ imugi-addons/
     └── src/
 ```
 
-See [SPEC.md](SPEC.md) for the `imugi-addon-v1` format, NDJSON progress, and SHA-256 verification rules.
+See [SPEC.md](SPEC.md) for the `imugi-addon-v1` format, NDJSON progress, `build-patch` CLI contract, and SHA-256 verification rules.
 
 ## Usage
 
