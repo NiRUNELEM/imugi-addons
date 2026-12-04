@@ -2,6 +2,7 @@ mod engines;
 mod migrate;
 mod pack_builder;
 mod schema;
+mod yooasset_core;
 
 use crate::pack_builder::PackBuildArgs;
 use crate::schema::{emit_progress, ToolCapabilities, CLI_SPEC_VERSION, TOOL_ID, TOOL_VERSION};
@@ -19,7 +20,6 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let mut master_path = PathBuf::new();
     let mut overlay_path: Option<PathBuf> = None;
     let mut errors_path: Option<PathBuf> = None;
-    let mut imugi_hub_path: Option<PathBuf> = None;
     let mut engine = "auto".to_string();
     let mut profile_id: Option<String> = None;
     let mut source_lang = "jp".to_string();
@@ -47,7 +47,8 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             "--master" if i + 1 < args.len() => { master_path = PathBuf::from(&args[i + 1]); i += 2; }
             "--in" if i + 1 < args.len() => { overlay_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--errors" if i + 1 < args.len() => { errors_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
-            "--imugi-hub" | "--imugi-tools" if i + 1 < args.len() => { imugi_hub_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            // Accept legacy bridge flag silently as a no-op for backward compatibility.
+            "--imugi-hub" | "--imugi-tools" if i + 1 < args.len() => { i += 2; }
             "--engine" if i + 1 < args.len() => { engine = args[i + 1].clone(); i += 2; }
             "--profile" if i + 1 < args.len() => { profile_id = Some(args[i + 1].clone()); i += 2; }
             "--source-lang" if i + 1 < args.len() => { source_lang = args[i + 1].clone(); i += 2; }
@@ -91,9 +92,20 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         "extract" => {
             if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
             if out_path.as_os_str().is_empty() { out_path = PathBuf::from("origin.json"); }
+            if let Some(ref cfg_p) = driver_config_path {
+                if let Ok(raw) = std::fs::read_to_string(cfg_p) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+                        if engine.eq_ignore_ascii_case("auto") {
+                            if let Some(e) = v.get("engine").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                                engine = e.trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
             let mut cb = |p: f32, m: &str| emit_progress(json_progress, p, m);
             let doc = engines::run_extract_engine(
-                &game_dir, &engine, profile_id.as_deref(), &source_lang, &out_path, imugi_hub_path.as_deref(), &mut cb,
+                &game_dir, &engine, profile_id.as_deref(), &source_lang, &out_path, driver_config_path.as_deref(), &mut cb,
             )?;
             if json_progress {
                 println!("{}", serde_json::json!({
@@ -230,19 +242,39 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             let eff_master = if !master_path.as_os_str().is_empty() {
                 master_path
             } else if !pack_dir.as_os_str().is_empty() {
-                pack_dir.join("translation_master.json")
+                let nested = pack_dir.join("pack").join("translation_master.json");
+                if nested.is_file() { nested } else { pack_dir.join("translation_master.json") }
             } else {
                 return Err("--master or --pack-dir containing translation_master.json is required".into());
             };
-            let raw_master = std::fs::read_to_string(&eff_master)
-                .map_err(|e| format!("Read master {}: {e}", eff_master.display()))?;
-            let master: crate::schema::MasterDocument = serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("Parse master {}: {e}", eff_master.display()))?;
+            let eff_pack_dir = if !pack_dir.as_os_str().is_empty() {
+                pack_dir
+            } else {
+                eff_master.parent().map(PathBuf::from).unwrap_or_default()
+            };
             std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
-            let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
-            let (eng, files_n, strings_n) = engines::build_engine_overrides(
-                &game_dir, &engine, &master, &source_lang, &target_lang, &out_path, &mut cb,
-            )?;
+            let resolved_eng = engines::resolve_engine(&game_dir, &engine)?;
+            let mut cb = |pct: f32, m: &str| emit_progress(true, pct, m);
+            let (eng, files_n, strings_n) = if resolved_eng == "yooasset_v231" {
+                let (fn_cnt, st_cnt) = engines::yooasset::build_patch(
+                    &game_dir,
+                    &eff_pack_dir,
+                    &eff_master,
+                    &out_path,
+                    &target_lang,
+                    driver_config_path.as_deref(),
+                    &mut cb,
+                )?;
+                (resolved_eng, fn_cnt, st_cnt)
+            } else {
+                let raw_master = std::fs::read_to_string(&eff_master)
+                    .map_err(|e| format!("Read master {}: {e}", eff_master.display()))?;
+                let master: crate::schema::MasterDocument = serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
+                    .map_err(|e| format!("Parse master {}: {e}", eff_master.display()))?;
+                engines::build_engine_overrides(
+                    &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &out_path, &mut cb,
+                )?
+            };
             let summary = format!("Staged {files_n} file(s), {strings_n} strings ({eng}) -> {}", out_path.display());
             println!("{}", serde_json::json!({
                 "event": "done", "engine": eng, "files": files_n, "strings": strings_n,
@@ -258,7 +290,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("imugi-toolkit v{TOOL_VERSION} ({CLI_SPEC_VERSION}) — headless Imugi Toolkit add-on worker");
-        eprintln!("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|build-pack> [options]");
+        eprintln!("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|audit|build-pack|build-patch> [options]");
         process::exit(1);
     }
     if let Err(err) = run_cli(&args) {

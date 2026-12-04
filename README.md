@@ -6,20 +6,21 @@ Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/
 
 | Add-on | Type | Version | Supported Engines | Source | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `0.4.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v0.4.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v0.4.0) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.0.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.0.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.0.0) |
 
 ## Imugi Toolkit Tools
 
-All actions run inside the **Imugi Hub Workbench** UI with live file status (`origin.json`, `delta_queue.jsonl`, `translation_master.json`):
+All workbench actions run inside the **Imugi Hub Workbench** UI with live file status (`origin.json`, `delta_queue.jsonl`, `translation_master.json`), and `build-patch` powers staged commits for `package_driver: "addon"` instances (including native YooAsset 2.3.1 CRC32-preserving patching):
 
 | Step / Tool | Description |
 | :--- | :--- |
 | **Probe Engine** | Detect game engine, build version, and recommended driver |
-| **01. Extract Source Text** | Extract translatable strings from the target game into `origin/origin.json` |
+| **01. Extract Source Text** | Extract translatable strings natively from the target game into `origin/origin.json` |
 | **02. Migrate & Export Delta** | Carry over existing translations across game builds and export untranslated `delta_queue.jsonl` |
 | **03. Merge Translated Delta** | Validate placeholders and RichText tags and merge translated entries into `translation_master.json` |
 | **04. Audit Translation QA** | Verify placeholders, keybinds, `static_ui` byte budgets, RichText tags, and leftover source text |
 | **05. Build Override Pack** | Repack translated files for RPG Maker / Godot / JSON games into `.imugi.zip` |
+| **Staged Patch (`build-patch`)** | Invoked by Imugi Hub to stage verified patched files (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) into an isolated staging directory for backup and atomic commit |
 
 ## Layout
 

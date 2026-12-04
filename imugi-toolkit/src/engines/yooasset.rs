@@ -1,91 +1,264 @@
-use crate::schema::{OriginDocument, OriginEntry, ProbeResult};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::schema::{OriginEntry, ProbeResult};
+use crate::yooasset_core::{
+    csv_lang, language_table, mmap_codec, serialized_file, thai_shaper, unity_bundle,
+    vstring_pool::{self, VStringPool},
+    yoo_manifest::YooManifest,
+};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Component, Path, PathBuf};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[derive(Deserialize, Clone, Debug)]
+pub struct FontSlotRule {
+    pub slot_name: String,
+    pub font_file: String,
+    #[serde(default)]
+    pub default_asset_paths: Vec<String>,
+}
 
-fn locate_unity_data_dir(game_dir: &Path) -> Option<(PathBuf, String)> {
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct CategoryRule {
+    pub id: String,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub table_prefixes: Vec<String>,
+    #[serde(default)]
+    pub table_exact: Vec<String>,
+    #[serde(default)]
+    pub is_fallback: bool,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct YooAssetConfig {
+    #[serde(default = "def_vstring_pkg")]
+    pub vstring_package: String,
+    #[serde(default = "def_one")]
+    pub vstring_path_key: i32,
+    #[serde(default = "def_table_pkg")]
+    pub table_package: String,
+    #[serde(default = "def_table_asset")]
+    pub table_asset_path: String,
+    #[serde(default = "def_default_pkg")]
+    pub default_package: String,
+    #[serde(default = "def_static_pkg")]
+    pub static_package: String,
+    #[serde(default)]
+    pub static_text_path: String,
+    #[serde(default)]
+    pub sdf_asset_paths: Vec<String>,
+    #[serde(default = "def_startup_res")]
+    pub startup_resources_asset: String,
+    #[serde(default = "def_startup_static")]
+    pub startup_static_asset: String,
+    #[serde(default)]
+    pub font_slots: Vec<FontSlotRule>,
+    #[serde(default)]
+    pub source_lang: Option<String>,
+    #[serde(default)]
+    pub use_thai_shaper: Option<bool>,
+    #[serde(default)]
+    pub mmap_keys_file: Option<String>,
+    #[serde(default)]
+    pub mmap_header_sha256: Option<String>,
+    #[serde(default)]
+    pub data_dir_name: Option<String>,
+    #[serde(default)]
+    pub category_rules: Vec<CategoryRule>,
+}
+
+fn def_vstring_pkg() -> String { "raw_base_package".into() }
+fn def_one() -> i32 { 1 }
+fn def_table_pkg() -> String { "raw_streaming_package".into() }
+fn def_table_asset() -> String { "Assets/ResourcesAssets/Config/NewTableMMap/table_data.bytes".into() }
+fn def_default_pkg() -> String { "default_package".into() }
+fn def_static_pkg() -> String { "static_package".into() }
+fn def_startup_res() -> String { "builtInLangString".into() }
+fn def_startup_static() -> String { "updatableBuiltInLangString".into() }
+
+impl Default for YooAssetConfig {
+    fn default() -> Self {
+        Self {
+            vstring_package: def_vstring_pkg(),
+            vstring_path_key: def_one(),
+            table_package: def_table_pkg(),
+            table_asset_path: def_table_asset(),
+            default_package: def_default_pkg(),
+            static_package: def_static_pkg(),
+            static_text_path: String::new(),
+            sdf_asset_paths: Vec::new(),
+            startup_resources_asset: def_startup_res(),
+            startup_static_asset: def_startup_static(),
+            font_slots: Vec::new(),
+            source_lang: None,
+            use_thai_shaper: None,
+            mmap_keys_file: None,
+            mmap_header_sha256: None,
+            data_dir_name: None,
+            category_rules: Vec::new(),
+        }
+    }
+}
+
+impl YooAssetConfig {
+    pub fn load_optional(path: Option<&Path>) -> Result<Self, String> {
+        let Some(p) = path else {
+            return Ok(Self::default());
+        };
+        let raw = fs::read_to_string(p)
+            .map_err(|e| format!("Failed to read driver config '{}': {e}", p.display()))?;
+        let mut cfg: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("Invalid driver config '{}': {e}", p.display()))?;
+        if cfg.vstring_package.trim().is_empty() { cfg.vstring_package = def_vstring_pkg(); }
+        if cfg.table_package.trim().is_empty() { cfg.table_package = def_table_pkg(); }
+        if cfg.table_asset_path.trim().is_empty() { cfg.table_asset_path = def_table_asset(); }
+        if cfg.default_package.trim().is_empty() { cfg.default_package = def_default_pkg(); }
+        if cfg.static_package.trim().is_empty() { cfg.static_package = def_static_pkg(); }
+        if cfg.startup_resources_asset.trim().is_empty() { cfg.startup_resources_asset = def_startup_res(); }
+        if cfg.startup_static_asset.trim().is_empty() { cfg.startup_static_asset = def_startup_static(); }
+        Ok(cfg)
+    }
+
+    fn effective_source_lang(&self, override_lang: Option<&str>) -> String {
+        if let Some(s) = override_lang.map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+        if let Some(ref s) = self.source_lang {
+            let t = s.trim();
+            if !t.is_empty() { return t.to_string(); }
+        }
+        let low = self.static_text_path.to_ascii_lowercase();
+        if low.contains("/kr/") { return "ko".into(); }
+        if low.contains("/tw/") { return "zh-tw".into(); }
+        "jp".into()
+    }
+
+    fn target_default_paths(&self, resolved_static_text: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .font_slots
+            .iter()
+            .flat_map(|s| s.default_asset_paths.iter().cloned())
+            .collect();
+        out.extend(self.sdf_asset_paths.iter().cloned());
+        if !resolved_static_text.is_empty() {
+            out.push(resolved_static_text.to_string());
+        }
+        out
+    }
+
+    fn font_file_for_asset_path(&self, asset_path: &str) -> Option<&str> {
+        self.font_slots
+            .iter()
+            .find(|s| s.default_asset_paths.iter().any(|p| p.eq_ignore_ascii_case(asset_path)))
+            .map(|s| s.font_file.as_str())
+    }
+
+    fn font_file_for_slot_name(&self, slot_name: &str) -> Option<&str> {
+        self.font_slots
+            .iter()
+            .find(|s| s.slot_name.eq_ignore_ascii_case(slot_name))
+            .map(|s| s.font_file.as_str())
+    }
+
+    fn is_sdf_asset(&self, asset_path: &str) -> bool {
+        self.sdf_asset_paths.iter().any(|p| p.eq_ignore_ascii_case(asset_path))
+    }
+
+    fn is_static_text_asset(&self, resolved_static_text: &str, asset_path: &str) -> bool {
+        !resolved_static_text.is_empty() && resolved_static_text.eq_ignore_ascii_case(asset_path)
+    }
+}
+
+fn is_yoo_data_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && (dir.join(".res").is_dir()
+            || dir.join("StreamingAssets").join(".res").is_dir()
+            || dir.join("StreamingAssets").join("yoo").is_dir())
+}
+
+fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str>) -> Option<(PathBuf, String, PathBuf)> {
+    if is_yoo_data_dir(game_dir) {
+        let name = game_dir.file_name().and_then(|n| n.to_str()).unwrap_or("Game_Data");
+        let exe = format!("{}.exe", name.trim_end_matches("_Data"));
+        return Some((game_dir.to_path_buf(), exe, PathBuf::new()));
+    }
+    if let Some(pref) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = game_dir.join(pref);
+        if is_yoo_data_dir(&cand) {
+            let exe = format!("{}.exe", pref.trim_end_matches("_Data"));
+            return Some((cand, exe, PathBuf::from(pref)));
+        }
+    }
     let rd = fs::read_dir(game_dir).ok()?;
     for ent in rd.flatten() {
         let p = ent.path();
         if p.is_dir() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.ends_with("_Data") && (p.join(".res").is_dir() || p.join("StreamingAssets").join("yoo").is_dir()) {
+            if name.ends_with("_Data") && is_yoo_data_dir(&p) {
                 let exe = format!("{}.exe", name.trim_end_matches("_Data"));
-                return Some((p, exe));
+                return Some((p, exe, PathBuf::from(name)));
             }
         }
     }
     None
 }
 
-fn read_yoo_manifest_version(pkg_dir: &Path) -> Option<String> {
-    let rd = fs::read_dir(pkg_dir).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        let name = ent.file_name().to_string_lossy().to_string();
-        if p.is_file() && name.ends_with(".bytes") && !name.contains(".hash") {
-            let mtime = p.metadata().ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if best.as_ref().is_none_or(|(prev, _)| mtime >= *prev) {
-                best = Some((mtime, p));
-            }
+fn find_manifest(data_dir: &Path, pkg: &str) -> Result<PathBuf, String> {
+    YooManifest::find_latest_update_manifest_path(data_dir, pkg)
+        .or_else(|| YooManifest::find_builtin_manifest_path(data_dir, pkg))
+        .ok_or_else(|| format!("Manifest not found for YooAsset package '{pkg}'"))
+}
+
+fn rel_path_slash(base: &Path, full: &Path) -> Result<String, String> {
+    let rel = full
+        .strip_prefix(base)
+        .map_err(|e| format!("Path {} not under {}: {e}", full.display(), base.display()))?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn safe_stage_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut out = root.to_path_buf();
+    for comp in Path::new(&rel.replace('\\', "/")).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            _ => return Err(format!("Blocked unsafe relative path: {rel}")),
         }
     }
-    let (_, mf_path) = best?;
-    let bytes = fs::read(&mf_path).ok()?;
-    if bytes.len() < 16 || u32::from_le_bytes(bytes[0..4].try_into().ok()?) != 0x0059_4F4F {
-        return None;
+    Ok(out)
+}
+
+fn write_staged_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating staged parent {}: {e}", parent.display()))?;
     }
-    let read_str = |buf: &[u8], off: &mut usize| -> Option<String> {
-        let len = u16::from_le_bytes(buf.get(*off..*off + 2)?.try_into().ok()?) as usize;
-        *off += 2;
-        let s = std::str::from_utf8(buf.get(*off..*off + len)?).ok()?.to_string();
-        *off += len;
-        Some(s)
-    };
-    let mut pos = 4usize;
-    let _file_ver = read_str(&bytes, &mut pos)?;
-    pos = pos.checked_add(4 + 4 + 4 + 1)?;
-    if let Some(_pkg_name) = read_str(&bytes, &mut pos) {
-        if let Some(pkg_ver) = read_str(&bytes, &mut pos) {
-            if !pkg_ver.is_empty() && pkg_ver.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
-                return Some(pkg_ver);
-            }
-        }
+    let tmp = path.with_extension("imugi_stage_tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("Failed writing staged {}: {e}", tmp.display()))?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("Failed replacing staged {}: {e}", path.display()))?;
     }
-    mf_path.file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.rsplit('_').next())
-        .filter(|tok| !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
-        .map(String::from)
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed finalizing staged {}: {e}", path.display())
+    })
 }
 
 pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
-    let (data_dir, exe) = locate_unity_data_dir(game_dir)?;
-    let res_dir = data_dir.join(".res");
-    let yoo_dir = data_dir.join("StreamingAssets").join("yoo");
-    let pkg_root = if res_dir.join("raw_base_package").is_dir() {
-        res_dir.join("raw_base_package")
-    } else if yoo_dir.join("raw_base_package").is_dir() {
-        yoo_dir.join("raw_base_package")
-    } else {
-        return None;
-    };
-    let ver = read_yoo_manifest_version(&pkg_root).unwrap_or_else(|| "unknown".into());
+    let (data_dir, exe, _) = locate_unity_data_dir(game_dir, None)?;
+    let mf_path = find_manifest(&data_dir, "raw_base_package").ok()?;
+    let ver = YooManifest::parse_file(&mf_path)
+        .map(|m| m.version)
+        .unwrap_or_else(|_| "unknown".into());
     Some(ProbeResult {
         detected: true,
         engine: "yooasset_v231".into(),
-        recommended_driver: "yooasset_v231".into(),
+        recommended_driver: "addon".into(),
         game_version: ver.clone(),
         executable_name: exe.clone(),
         file_count: 1,
@@ -93,70 +266,1109 @@ pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
     })
 }
 
-pub fn resolve_imugi_hub_exe(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit.filter(|p| p.is_file()) {
-        return Some(p.to_path_buf());
+#[derive(Clone, Debug)]
+struct DefaultAssetSegment {
+    asset_path: String,
+    pack_path: PathBuf,
+    offset: usize,
+    size: usize,
+    is_update: bool,
+}
+
+fn find_default_package_segments(
+    default_package: &str,
+    data_dir: &Path,
+    default_upd_mf: &YooManifest,
+    default_builtin_mf: Option<&YooManifest>,
+    pool: &VStringPool,
+    targets: &[&str],
+) -> Vec<DefaultAssetSegment> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut collect = |mf: &YooManifest, is_update: bool| {
+        for (ap, b, p) in mf.find_assets_by_paths(pool, targets) {
+            if let Some(pack_path) = YooManifest::resolve_pack_file_path(data_dir, default_package, &p.name, is_update) {
+                let (off, sz) = (b.offset as usize, b.size as usize);
+                if seen.insert((pack_path.clone(), off, sz)) {
+                    out.push(DefaultAssetSegment {
+                        asset_path: ap,
+                        pack_path,
+                        offset: off,
+                        size: sz,
+                        is_update,
+                    });
+                }
+            }
+        }
+    };
+    collect(default_upd_mf, true);
+    if let Some(b_mf) = default_builtin_mf {
+        collect(b_mf, false);
     }
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            for rel in [
-                "imugi-hub.exe",
-                "../imugi-hub.exe",
-                "../../../target/release/imugi-hub.exe",
-                "../../../../target/release/imugi-hub.exe",
-            ] {
-                let cand = dir.join(rel);
-                if cand.is_file() { return Some(cand); }
+    out
+}
+
+fn auto_resolve_static_text_path(
+    cfg: &YooAssetConfig,
+    source_lang: &str,
+    default_upd_mf: &YooManifest,
+    default_builtin_mf: Option<&YooManifest>,
+    pool: &VStringPool,
+) -> String {
+    if !cfg.static_text_path.trim().is_empty() {
+        return cfg.static_text_path.trim().to_string();
+    }
+    let low_lang = source_lang.trim().to_ascii_lowercase();
+    let lang_dir = match low_lang.as_str() {
+        "ko" | "kr" => "kr",
+        "zh-tw" | "tw" | "cht" => "tw",
+        other => other,
+    };
+    let mut fallback: Option<String> = None;
+    let needle_lang = format!("/{lang_dir}/");
+    for mf in std::iter::once(default_upd_mf).chain(default_builtin_mf) {
+        for a in &mf.assets {
+            if let Some(ap) = pool.get_string(a.path_key) {
+                let low = ap.to_ascii_lowercase();
+                if low.ends_with("ast_statictextkeyconfig.asset") {
+                    if low.contains(&needle_lang) {
+                        return ap;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(ap);
+                    }
+                }
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for rel in [
-            "imugi-hub.exe",
-            "target/release/imugi-hub.exe",
-            "../../target/release/imugi-hub.exe",
-        ] {
-            let cand = cwd.join(rel);
-            if cand.is_file() { return Some(cand); }
+    fallback.unwrap_or_default()
+}
+
+fn resolve_table_lang_key<'a>(
+    lang_tables: &'a BTreeMap<String, BTreeMap<String, u32>>,
+    want: &str,
+) -> Result<(&'a str, &'a BTreeMap<String, u32>), String> {
+    if let Some((k, v)) = lang_tables.get_key_value(want) {
+        return Ok((k.as_str(), v));
+    }
+    let low = want.trim().to_ascii_lowercase();
+    let aliases: &[&str] = match low.as_str() {
+        "jp" | "ja" => &["jp", "ja"],
+        "ko" | "kr" => &["ko", "kr"],
+        "zh-tw" | "tw" | "cht" => &["zh-tw", "tw", "cht", "zh_tw"],
+        "zh-cn" | "cn" | "chs" => &["zh-cn", "cn", "chs", "zh_cn"],
+        _ => &[low.as_str()],
+    };
+    for alias in aliases {
+        if let Some((k, v)) = lang_tables.iter().find(|(k, _)| k.eq_ignore_ascii_case(alias)) {
+            return Ok((k.as_str(), v));
+        }
+    }
+    if lang_tables.len() == 1 {
+        let (k, v) = lang_tables.iter().next().unwrap();
+        return Ok((k.as_str(), v));
+    }
+    let avail: Vec<&str> = lang_tables.keys().map(String::as_str).collect();
+    Err(format!("Language '{want}' not found in table_data.bytes (available: {avail:?})"))
+}
+
+fn make_origin_key(hash: u64, source: &str) -> String {
+    let digest = Sha256::digest(source.as_bytes());
+    let short_hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hash:016x}:{short_hex}")
+}
+
+fn default_category_rules() -> Vec<CategoryRule> {
+    vec![
+        CategoryRule {
+            id: "01_ui_system".into(),
+            kinds: vec!["static_ui".into(), "startup".into()],
+            table_prefixes: vec![
+                "option".into(),
+                "common_".into(),
+                "ui_".into(),
+                "system_".into(),
+                "mail".into(),
+                "shop".into(),
+                "gacha".into(),
+            ],
+            table_exact: Vec::new(),
+            is_fallback: false,
+        },
+        CategoryRule {
+            id: "02_story_dialogue".into(),
+            kinds: Vec::new(),
+            table_prefixes: vec!["story".into(), "words".into(), "char_".into(), "task".into()],
+            table_exact: Vec::new(),
+            is_fallback: false,
+        },
+        CategoryRule {
+            id: "03_misc_other".into(),
+            kinds: Vec::new(),
+            table_prefixes: Vec::new(),
+            table_exact: Vec::new(),
+            is_fallback: true,
+        },
+    ]
+}
+
+fn classify_entry(rules: &[CategoryRule], kind: &str, tables: &[String]) -> String {
+    let eff_rules;
+    let active = if rules.is_empty() {
+        eff_rules = default_category_rules();
+        eff_rules.as_slice()
+    } else {
+        rules
+    };
+    let fallback = active
+        .iter()
+        .find(|r| r.is_fallback)
+        .or_else(|| active.last())
+        .map(|r| r.id.clone())
+        .unwrap_or_else(|| "uncategorized".into());
+
+    if let Some(r) = active
+        .iter()
+        .find(|r| r.kinds.iter().any(|k| k.eq_ignore_ascii_case(kind)))
+    {
+        return r.id.clone();
+    }
+
+    let mut scores = vec![0usize; active.len()];
+    for tbl in tables {
+        let tl = tbl.to_ascii_lowercase();
+        if let Some((idx, _)) = active.iter().enumerate().rev().find(|(_, r)| {
+            !r.is_fallback
+                && (r.table_exact.iter().any(|ex| tl == ex.to_ascii_lowercase())
+                    || r.table_prefixes.iter().any(|p| tl.starts_with(&p.to_ascii_lowercase())))
+        }) {
+            scores[idx] += 1;
+        }
+    }
+    scores
+        .iter()
+        .enumerate()
+        .filter(|(_, &sc)| sc > 0)
+        .max_by_key(|&(idx, &sc)| (sc, idx))
+        .map(|(idx, _)| active[idx].id.clone())
+        .unwrap_or(fallback)
+}
+
+fn resolve_explicit_keys_path(cfg: &YooAssetConfig, search_dirs: &[&Path]) -> Option<PathBuf> {
+    let raw = cfg.mmap_keys_file.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        return p.is_file().then_some(p);
+    }
+    for base in search_dirs {
+        let cand = base.join(&p);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None
 }
 
-pub fn extract_via_bridge(
-    game_dir: &Path,
-    profile_id: Option<&str>,
-    source_lang: &str,
-    out_path: &Path,
-    imugi_hub_override: Option<&Path>,
-    on_prog: &mut dyn FnMut(f32, &str),
-) -> Result<(BTreeMap<String, OriginEntry>, String), String> {
-    let exe = resolve_imugi_hub_exe(imugi_hub_override).ok_or_else(|| {
-        "YooAsset 2.3.1 bridge requires imugi-hub.exe (pass --imugi-hub <path> or place imugi-hub.exe nearby)".to_string()
-    })?;
-    on_prog(0.15, &format!("Invoking YooAsset 2.3.1 bridge ({})...", exe.display()));
-    let mut cmd = Command::new(&exe);
-    cmd.arg("extract")
-        .arg("--game-dir").arg(game_dir)
-        .arg("--lang").arg(source_lang)
-        .arg("--out").arg(out_path);
-    if let Some(pid) = profile_id.filter(|s| !s.trim().is_empty()) {
-        cmd.arg("--profile").arg(pid);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+fn load_vstring_pack_path(
+    data_dir: &Path,
+    mf: &YooManifest,
+    vstring_package: &str,
+    vstring_path_key: i32,
+) -> Result<PathBuf, String> {
+    let v_asset = mf
+        .assets
+        .iter()
+        .find(|a| a.path_key == vstring_path_key)
+        .ok_or_else(|| format!("VString asset (path_key={vstring_path_key}) not found in {vstring_package}"))?;
+    let v_pack = &mf.packs[mf.bundles[v_asset.bundle_index as usize].pack_id as usize];
+    YooManifest::resolve_pack_file_path(data_dir, vstring_package, &v_pack.name, true)
+        .ok_or_else(|| format!("Missing VString pack file: {}", v_pack.name))
+}
 
-    let output = cmd.output().map_err(|e| format!("Failed launching {}: {e}", exe.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!("YooAsset bridge failed: {} {}", stderr.trim(), stdout.trim()));
+/// Native 100% standalone YooAsset 2.3.1 text extractor (strictly read-only on `game_dir`).
+pub fn extract_native(
+    game_dir: &Path,
+    source_lang_arg: &str,
+    driver_config_path: Option<&Path>,
+    on_prog: &mut dyn FnMut(f32, &str),
+) -> Result<(BTreeMap<String, OriginEntry>, String, String), String> {
+    let cfg = YooAssetConfig::load_optional(driver_config_path)?;
+    let (data_dir, _, _) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())
+        .ok_or_else(|| format!("Cannot locate YooAsset *_Data folder inside {}", game_dir.display()))?;
+    let source_lang = cfg.effective_source_lang(
+        if source_lang_arg.trim().is_empty() { None } else { Some(source_lang_arg) },
+    );
+
+    on_prog(0.08, "Loading YooAsset 2.3.1 manifests & MMap v1 key table...");
+    let explicit_keys = resolve_explicit_keys_path(&cfg, &[&data_dir, game_dir]);
+    mmap_codec::configure_for_game_dir(
+        &data_dir,
+        explicit_keys.as_deref(),
+        cfg.mmap_header_sha256.as_deref(),
+    )?;
+
+    let raw_base_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.vstring_package)?)?;
+    let raw_stream_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.table_package)?)?;
+    let default_upd_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.default_package)?)?;
+    let default_builtin_mf = YooManifest::find_builtin_manifest_path(&data_dir, &cfg.default_package)
+        .map(|p| YooManifest::parse_file(&p))
+        .transpose()?;
+    let static_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.static_package)?)?;
+
+    on_prog(0.22, "Decoding VStringPool...");
+    let vstring_path = load_vstring_pack_path(&data_dir, &raw_base_mf, &cfg.vstring_package, cfg.vstring_path_key)?;
+    let pool = VStringPool::parse(mmap_codec::decode_file(&vstring_path)?)?;
+
+    on_prog(0.40, "Extracting StaticText & startup CSV...");
+    let resolved_st_path = auto_resolve_static_text_path(
+        &cfg,
+        &source_lang,
+        &default_upd_mf,
+        default_builtin_mf.as_ref(),
+        &pool,
+    );
+    let mut static_ui = BTreeMap::new();
+    if !resolved_st_path.is_empty() {
+        let st_target = [resolved_st_path.as_str()];
+        let mut segs = find_default_package_segments(
+            &cfg.default_package,
+            &data_dir,
+            &default_upd_mf,
+            default_builtin_mf.as_ref(),
+            &pool,
+            &st_target,
+        );
+        segs.sort_by_key(|s| s.is_update);
+        for seg in segs {
+            let raw = fs::read(&seg.pack_path).map_err(|e| e.to_string())?;
+            let slice = &raw[seg.offset..seg.offset + seg.size];
+            let mut ub = unity_bundle::unpack_readonly(slice)?;
+            drop(raw);
+            let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+            drop(ub);
+            for st in doc.objects.iter().filter(|o| o.class_id == 114) {
+                for (k, v) in serialized_file::read_static_text_pairs(&st.data) {
+                    static_ui.insert(k, v);
+                }
+            }
+        }
     }
-    on_prog(0.85, "Normalizing extracted YooAsset origin.json...");
-    let raw = fs::read_to_string(out_path)
-        .map_err(|e| format!("Failed reading extracted {}: {e}", out_path.display()))?;
-    let doc: OriginDocument = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("Invalid origin.json from bridge: {e}"))?;
-    on_prog(1.0, &format!("Extracted {} YooAsset strings (Build {})", doc.origin.len(), doc.raw_base_version));
-    Ok((doc.origin, doc.raw_base_version))
+    drop(default_upd_mf);
+    drop(default_builtin_mf);
+
+    let mut startup: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    let res_path = data_dir.join("resources.assets");
+    if res_path.is_file() && !cfg.startup_resources_asset.is_empty() {
+        let res_doc = serialized_file::SerializedFileDoc::parse(
+            fs::read(&res_path).map_err(|e| e.to_string())?,
+        )?;
+        if let Some(obj) = res_doc
+            .objects
+            .iter()
+            .find(|o| o.class_id == 49 && o.name == cfg.startup_resources_asset)
+        {
+            let csv = serialized_file::read_text_asset_script(&obj.data);
+            for (k, v) in csv_lang::read_built_in_lang_csv_for(&csv, &source_lang)? {
+                startup
+                    .entry(k)
+                    .or_insert_with(|| (v, BTreeSet::new()))
+                    .1
+                    .insert(cfg.startup_resources_asset.clone());
+            }
+        }
+    }
+    if !cfg.startup_static_asset.is_empty() {
+        if let Some(sp) = static_mf.packs.iter().max_by_key(|p| p.size) {
+            if let Some(static_path) = YooManifest::resolve_pack_file_path(
+                &data_dir,
+                &cfg.static_package,
+                &sp.name,
+                false,
+            ) {
+                let raw = fs::read(&static_path).map_err(|e| e.to_string())?;
+                let mut ub = unity_bundle::unpack_readonly(&raw)?;
+                drop(raw);
+                let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                drop(ub);
+                if let Some(obj) = doc
+                    .objects
+                    .iter()
+                    .find(|o| o.class_id == 49 && o.name == cfg.startup_static_asset)
+                {
+                    let csv = serialized_file::read_text_asset_script(&obj.data);
+                    for (k, v) in csv_lang::read_built_in_lang_csv_for(&csv, &source_lang)? {
+                        let entry = startup.entry(k).or_insert_with(|| (v.clone(), BTreeSet::new()));
+                        entry.0 = v;
+                        entry.1.insert(cfg.startup_static_asset.clone());
+                    }
+                }
+            }
+        }
+    }
+    drop(static_mf);
+
+    on_prog(0.62, "Decoding language tables (LRGB1001)...");
+    let (_, table_pack) = raw_stream_mf
+        .find_asset_by_path(&pool, &cfg.table_asset_path)
+        .ok_or_else(|| format!("Table asset '{}' not found", cfg.table_asset_path))?;
+    let table_path = YooManifest::resolve_pack_file_path(
+        &data_dir,
+        &cfg.table_package,
+        &table_pack.name,
+        true,
+    )
+    .ok_or_else(|| format!("Missing table pack file: {}", table_pack.name))?;
+    let table_plain = mmap_codec::decode_file(&table_path)?;
+    let table_index = language_table::read_index(&table_plain)?;
+    let (_, lang_tables) = resolve_table_lang_key(&table_index.lang_tables, &source_lang)?;
+
+    let key_to_hash = pool.build_key_to_hash_vec();
+    let mut gp_origin: BTreeMap<String, (u64, String, BTreeSet<String>)> = BTreeMap::new();
+    for (table_name, &phys_off) in lang_tables {
+        for r in language_table::read_rows(&table_plain, phys_off)? {
+            let ki = r.vstring_key as i32;
+            if let Some(text) = pool.get_string(ki) {
+                let hash = key_to_hash.get(ki as usize).copied().unwrap_or(0);
+                let mkey = make_origin_key(hash, &text);
+                gp_origin
+                    .entry(mkey)
+                    .or_insert_with(|| (hash, text, BTreeSet::new()))
+                    .2
+                    .insert(table_name.clone());
+            }
+        }
+    }
+    let raw_base_ver = raw_base_mf.version.clone();
+    let raw_stream_ver = raw_stream_mf.version.clone();
+    drop(raw_base_mf);
+    drop(raw_stream_mf);
+    drop(pool);
+    drop(table_plain);
+
+    on_prog(0.88, "Classifying & indexing extracted strings...");
+    let mut origin: BTreeMap<String, OriginEntry> = BTreeMap::new();
+    for (k, (hash, text, tbls)) in gp_origin {
+        let tvec: Vec<String> = tbls.into_iter().collect();
+        let cat = classify_entry(&cfg.category_rules, "gameplay", &tvec);
+        origin.insert(k, OriginEntry { origin: text, kind: "gameplay".into(), category: cat, hash, tables: tvec });
+    }
+    for (sk, text) in static_ui {
+        let tvec = vec!["ast_staticTextKeyConfig".to_string()];
+        let cat = classify_entry(&cfg.category_rules, "static_ui", &tvec);
+        origin.insert(
+            format!("static_ui:{sk}"),
+            OriginEntry { origin: text, kind: "static_ui".into(), category: cat, hash: 0, tables: tvec },
+        );
+    }
+    for (ck, (text, tbls)) in startup {
+        let tvec: Vec<String> = tbls.into_iter().collect();
+        let cat = classify_entry(&cfg.category_rules, "startup", &tvec);
+        origin.insert(
+            format!("startup:{ck}"),
+            OriginEntry { origin: text, kind: "startup".into(), category: cat, hash: 0, tables: tvec },
+        );
+    }
+    on_prog(1.0, &format!("Extracted {} YooAsset strings (Build {})", origin.len(), raw_base_ver));
+    Ok((origin, raw_base_ver, raw_stream_ver))
+}
+
+struct PatchPayload {
+    gameplay_by_source: HashMap<(u64, String), String>,
+    static_ui: Vec<(String, String)>,
+    static_ui_en: HashMap<String, String>,
+    startup: HashMap<String, String>,
+}
+
+fn exact_hash_from_key(k: &str, fallback: u64) -> u64 {
+    k.split_once(':')
+        .and_then(|(hex, _)| if hex.len() == 16 { u64::from_str_radix(hex, 16).ok() } else { None })
+        .unwrap_or(fallback)
+}
+
+/// Streaming JSON reader for `translation_master.json` (low peak RAM).
+fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: bool) -> Result<PatchPayload, String> {
+    #[derive(Deserialize)]
+    struct StreamEntry {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        hash: u64,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        target: String,
+    }
+    struct EntriesVisitor<'a> {
+        payload: &'a mut PatchPayload,
+        use_thai_shaper: bool,
+    }
+    impl<'de> Visitor<'de> for EntriesVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("master entries map") }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let fmt_text = |s: &str, strip_zwsp: bool| -> String {
+                let clean = if strip_zwsp { s.replace('\u{200B}', "") } else { s.to_string() };
+                if self.use_thai_shaper { thai_shaper::shape_thai_for_tmp(&clean) } else { clean }
+            };
+            while let Some((k, e)) = map.next_entry::<String, StreamEntry>()? {
+                if e.target.trim().is_empty() || e.target == e.source { continue; }
+                match e.kind.as_str() {
+                    "static_ui" => if let Some(sk) = k.strip_prefix("static_ui:") {
+                        self.payload.static_ui.push((sk.to_string(), fmt_text(&e.target, true)));
+                    },
+                    "startup" => if let Some(ck) = k.strip_prefix("startup:") {
+                        self.payload.startup.insert(ck.to_string(), fmt_text(&e.target, true));
+                    },
+                    _ => {
+                        let h = exact_hash_from_key(&k, e.hash);
+                        self.payload.gameplay_by_source.insert((h, e.source), fmt_text(&e.target, false));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+    struct EntriesSeed<'a> {
+        payload: &'a mut PatchPayload,
+        use_thai_shaper: bool,
+    }
+    impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(EntriesVisitor { payload: self.payload, use_thai_shaper: self.use_thai_shaper })
+        }
+    }
+    struct RootVisitor<'a> {
+        payload: &'a mut PatchPayload,
+        use_thai_shaper: bool,
+    }
+    impl<'de> Visitor<'de> for RootVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("master json root") }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "entries" {
+                    map.next_value_seed(EntriesSeed { payload: self.payload, use_thai_shaper: self.use_thai_shaper })?;
+                } else {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let static_ui_en: HashMap<String, String> = master_path
+        .parent()
+        .map(|p| p.join("static_ui_en_fallback.json"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| fs::read_to_string(pack_dir.join("pack").join("static_ui_en_fallback.json")).ok())
+        .or_else(|| fs::read_to_string(pack_dir.join("static_ui_en_fallback.json")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut payload = PatchPayload {
+        gameplay_by_source: HashMap::with_capacity(65536),
+        static_ui: Vec::new(),
+        static_ui_en,
+        startup: HashMap::new(),
+    };
+    use std::io::BufRead;
+    let f = File::open(master_path).map_err(|e| format!("Failed to open {}: {e}", master_path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    if reader.fill_buf().map_err(|e| format!("Failed to read {}: {e}", master_path.display()))?.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        reader.consume(3);
+    }
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    de.deserialize_map(RootVisitor { payload: &mut payload, use_thai_shaper })
+        .map_err(|e| format!("Failed to parse {}: {e}", master_path.display()))?;
+    Ok(payload)
+}
+
+fn load_pack_font_map(
+    cfg: &YooAssetConfig,
+    pack_dir: &Path,
+    master_path: &Path,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut map = BTreeMap::new();
+    let master_dir = master_path.parent().unwrap_or(pack_dir);
+    for slot in &cfg.font_slots {
+        if map.contains_key(&slot.font_file) {
+            continue;
+        }
+        let rel = slot.font_file.trim().replace('\\', "/");
+        let stripped = rel.strip_prefix("pack/").unwrap_or(&rel);
+        let file_name = Path::new(&rel).file_name().and_then(|n| n.to_str()).unwrap_or(&rel);
+        let candidates = [
+            pack_dir.join(&rel),
+            pack_dir.join(stripped),
+            pack_dir.join("pack").join("fonts").join(file_name),
+            pack_dir.join("fonts").join(file_name),
+            master_dir.join("fonts").join(file_name),
+            master_dir.join(&rel),
+            master_dir.join(stripped),
+        ];
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            let bytes = fs::read(&found)
+                .map_err(|e| format!("Failed reading font '{}' for slot '{}': {e}", found.display(), slot.slot_name))?;
+            map.insert(slot.font_file.clone(), bytes);
+        }
+    }
+    Ok(map)
+}
+
+/// Builds CRC32-preserving YooAsset 2.3.1 patched files strictly into `out_dir/<data_dir_name>/...`
+/// without ever writing to `game_dir`.
+pub fn build_patch(
+    game_dir: &Path,
+    pack_dir: &Path,
+    master_path: &Path,
+    out_dir: &Path,
+    lang_code: &str,
+    driver_config_path: Option<&Path>,
+    on_prog: &mut dyn FnMut(f32, &str),
+) -> Result<(usize, usize), String> {
+    let cfg = YooAssetConfig::load_optional(driver_config_path)?;
+    let (data_dir, _, data_rel_prefix) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())
+        .ok_or_else(|| format!("Cannot locate YooAsset *_Data folder inside {}", game_dir.display()))?;
+    let stage_data_root = if data_rel_prefix.as_os_str().is_empty() {
+        out_dir.to_path_buf()
+    } else {
+        out_dir.join(&data_rel_prefix)
+    };
+    fs::create_dir_all(&stage_data_root)
+        .map_err(|e| format!("Failed creating staged data dir {}: {e}", stage_data_root.display()))?;
+
+    let use_thai_shaper = cfg
+        .use_thai_shaper
+        .unwrap_or_else(|| lang_code.eq_ignore_ascii_case("th"));
+    let configured_src_lang = cfg.effective_source_lang(None);
+
+    on_prog(0.05, &format!("Loading {} translation master & YooAsset 2.3.1 manifests...", lang_code.to_uppercase()));
+    let master_dir = master_path.parent().unwrap_or(pack_dir);
+    let explicit_keys = resolve_explicit_keys_path(&cfg, &[pack_dir, master_dir, &data_dir, game_dir]);
+    mmap_codec::configure_for_game_dir(
+        &data_dir,
+        explicit_keys.as_deref(),
+        cfg.mmap_header_sha256.as_deref(),
+    )?;
+
+    let mut payload = load_master_payload(pack_dir, master_path, use_thai_shaper)?;
+    let font_map = load_pack_font_map(&cfg, pack_dir, master_path)?;
+
+    let raw_base_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.vstring_package)?)?;
+    let raw_stream_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.table_package)?)?;
+    let default_upd_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.default_package)?)?;
+    let default_builtin_mf = YooManifest::find_builtin_manifest_path(&data_dir, &cfg.default_package)
+        .map(|p| YooManifest::parse_file(&p))
+        .transpose()?;
+    let static_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.static_package)?)?;
+
+    let jp_vstring_path = load_vstring_pack_path(&data_dir, &raw_base_mf, &cfg.vstring_package, cfg.vstring_path_key)?;
+    let errs = raw_base_mf.verify_pack_file(&jp_vstring_path)?;
+    if !errs.is_empty() {
+        return Err(format!("Original vstring verification failed: {}", errs.join("; ")));
+    }
+    let (vstring_plain, vstring_header, vstring_orig_crc) = mmap_codec::decode_file_with_meta(&jp_vstring_path)?;
+    let jp_pool = VStringPool::parse(vstring_plain)?;
+
+    let (_, t_pack) = raw_stream_mf
+        .find_asset_by_path(&jp_pool, &cfg.table_asset_path)
+        .ok_or_else(|| format!("Table asset '{}' not found", cfg.table_asset_path))?;
+    let jp_table_path = YooManifest::resolve_pack_file_path(&data_dir, &cfg.table_package, &t_pack.name, true)
+        .ok_or_else(|| format!("Missing {}", t_pack.name))?;
+    let errs = raw_stream_mf.verify_pack_file(&jp_table_path)?;
+    if !errs.is_empty() {
+        return Err(format!("Original table verification failed: {}", errs.join("; ")));
+    }
+
+    let static_pack = static_mf
+        .packs
+        .iter()
+        .max_by_key(|p| p.size)
+        .ok_or_else(|| "No packs in static_package".to_string())?;
+    let jp_static_path = YooManifest::resolve_pack_file_path(&data_dir, &cfg.static_package, &static_pack.name, false)
+        .ok_or_else(|| format!("Missing {}", static_pack.name))?;
+
+    let resolved_static_text = auto_resolve_static_text_path(
+        &cfg,
+        &configured_src_lang,
+        &default_upd_mf,
+        default_builtin_mf.as_ref(),
+        &jp_pool,
+    );
+
+    struct SegTask {
+        asset_path: String,
+        offset: usize,
+        size: usize,
+        is_update: bool,
+    }
+    let mut pack_plans: BTreeMap<String, Vec<SegTask>> = BTreeMap::new();
+    let targets = cfg.target_default_paths(&resolved_static_text);
+    let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    for seg in find_default_package_segments(
+        &cfg.default_package,
+        &data_dir,
+        &default_upd_mf,
+        default_builtin_mf.as_ref(),
+        &jp_pool,
+        &target_refs,
+    ) {
+        let rel = rel_path_slash(&data_dir, &seg.pack_path)?;
+        pack_plans.entry(rel).or_default().push(SegTask {
+            asset_path: seg.asset_path,
+            offset: seg.offset,
+            size: seg.size,
+            is_update: seg.is_update,
+        });
+    }
+
+    let rel_vstring = rel_path_slash(&data_dir, &jp_vstring_path)?;
+    let rel_table = rel_path_slash(&data_dir, &jp_table_path)?;
+    let rel_static = rel_path_slash(&data_dir, &jp_static_path)?;
+    let rel_res_assets = "resources.assets".to_string();
+    let patch_res_assets = !payload.startup.is_empty()
+        && !cfg.startup_resources_asset.is_empty()
+        && data_dir.join(&rel_res_assets).is_file();
+
+    let mut staged_count = 0usize;
+    let mut save_staged = |rel: &str, bytes: &[u8]| -> Result<PathBuf, String> {
+        let sp = safe_stage_path(&stage_data_root, rel)?;
+        write_staged_atomic(&sp, bytes)?;
+        staged_count += 1;
+        Ok(sp)
+    };
+
+    // 1. VStringPool (In-Place String Reclamation) + Language Table
+    on_prog(0.25, "[1/4] Rebuilding VStringPool & language table (CRC32-preserving)...");
+    let jp_table_plain = mmap_codec::decode_file(&jp_table_path)?;
+    let jp_table_idx = language_table::read_index(&jp_table_plain)?;
+    let (eff_table_lang, jp_lang_tables) = resolve_table_lang_key(&jp_table_idx.lang_tables, &configured_src_lang)?;
+    let eff_table_lang = eff_table_lang.to_string();
+    let key_to_hash = jp_pool.build_key_to_hash_vec();
+
+    let mut protected_keys: HashSet<i32> = [0, cfg.vstring_path_key].into_iter().collect();
+    for mf in [&raw_base_mf, &raw_stream_mf, &default_upd_mf, &static_mf] {
+        protected_keys.extend(mf.assets.iter().map(|a| a.path_key));
+    }
+    if let Some(ref b_mf) = default_builtin_mf {
+        protected_keys.extend(b_mf.assets.iter().map(|a| a.path_key));
+    }
+
+    let mut in_place_replacements: HashMap<i32, String> = HashMap::new();
+    let mut additions: Vec<(String, u64)> = Vec::new();
+    let mut added_lookup: HashMap<(u64, String), u32> = HashMap::new();
+    let mut table_replacements: HashMap<String, HashMap<i64, u32>> = HashMap::new();
+
+    let mut intern_target = |hash: u64, target: String| -> u32 {
+        if let Some(k) = jp_pool.lookup(hash, Some(&target)) {
+            return k as u32;
+        }
+        let tok = (hash, target);
+        if let Some(&nk) = added_lookup.get(&tok) {
+            return nk;
+        }
+        let nk = (jp_pool.count + additions.len()) as u32;
+        additions.push((tok.1.clone(), hash));
+        added_lookup.insert(tok, nk);
+        nk
+    };
+
+    let mut matched_rows_total = 0usize;
+    for (t_name, &phys_off) in jp_lang_tables {
+        if payload.gameplay_by_source.is_empty() {
+            continue;
+        }
+        let mut rep_map = HashMap::new();
+        for r in language_table::read_rows(&jp_table_plain, phys_off)? {
+            let key_i32 = r.vstring_key as i32;
+            if let Some(src_text) = jp_pool.get_string(key_i32) {
+                let h = key_to_hash.get(key_i32 as usize).copied().unwrap_or(0);
+                if let Some(tgt) = payload.gameplay_by_source.get(&(h, src_text.clone())) {
+                    matched_rows_total += 1;
+                    if !protected_keys.contains(&key_i32) && !src_text.starts_with("Assets/") {
+                        in_place_replacements
+                            .entry(key_i32)
+                            .or_insert_with(|| tgt.clone());
+                    } else {
+                        rep_map.insert(r.id, intern_target(h, tgt.clone()));
+                    }
+                }
+            }
+        }
+        if !rep_map.is_empty() {
+            table_replacements.insert(t_name.clone(), rep_map);
+        }
+    }
+    drop(key_to_hash);
+    drop(protected_keys);
+    drop(added_lookup);
+    payload.gameplay_by_source.clear();
+    payload.gameplay_by_source.shrink_to_fit();
+
+    if !table_replacements.is_empty() {
+        let jp_table_orig_enc = fs::read(&jp_table_path).map_err(|e| e.to_string())?;
+        let tbl_res = language_table::patch_table_with_crc(
+            &jp_table_orig_enc,
+            &jp_table_plain,
+            &table_replacements,
+            &eff_table_lang,
+        )?;
+        let sp_t = save_staged(&rel_table, &tbl_res.encrypted_bytes)?;
+        let errs = raw_stream_mf.verify_pack_file(&sp_t)?;
+        if !errs.is_empty() {
+            return Err(format!("Staged table failed verification: {}", errs.join("; ")));
+        }
+        on_prog(
+            0.38,
+            &format!(
+                "Language table: replaced {}/{} rows, CRC32={:08x} OK",
+                tbl_res.replaced_rows, tbl_res.total_rows, tbl_res.original_crc32
+            ),
+        );
+    }
+    drop(jp_table_idx);
+    drop(jp_table_plain);
+    drop(table_replacements);
+
+    let reclaimed_cnt = in_place_replacements.len();
+    let pool_res = vstring_pool::rebuild_fixed_size_owned(
+        vstring_orig_crc,
+        &vstring_header,
+        jp_pool,
+        &in_place_replacements,
+        &additions,
+    )?;
+    drop(in_place_replacements);
+    drop(additions);
+    let sp_v = save_staged(&rel_vstring, &pool_res.encrypted_bytes)?;
+    let added_cnt = pool_res.added_string_count;
+    let pool_crc = pool_res.original_crc32;
+    drop(pool_res);
+    let errs = raw_base_mf.verify_pack_file(&sp_v)?;
+    if !errs.is_empty() {
+        return Err(format!("Staged vstring failed verification: {}", errs.join("; ")));
+    }
+    drop(raw_base_mf);
+    drop(raw_stream_mf);
+    on_prog(
+        0.52,
+        &format!(
+            "VStringPool: reclaimed {reclaimed_cnt} keys ({matched_rows_total} rows), +{added_cnt} appended, CRC32={pool_crc:08x} OK"
+        ),
+    );
+
+    let mut total_strings = reclaimed_cnt + added_cnt;
+
+    // 2. resources.assets + static_package
+    on_prog(0.60, "[2/4] Patching startup CSV & static package fonts...");
+    if patch_res_assets {
+        let res_raw = fs::read(data_dir.join(&rel_res_assets)).map_err(|e| e.to_string())?;
+        let orig_len = res_raw.len();
+        let mut res_doc = serialized_file::SerializedFileDoc::parse(res_raw)?;
+        if let Some(obj) = res_doc
+            .objects
+            .iter_mut()
+            .find(|o| o.class_id == 49 && o.name == cfg.startup_resources_asset)
+        {
+            let csv = serialized_file::read_text_asset_script(&obj.data);
+            let (patched, _, rep) = csv_lang::patch_built_in_lang_csv_for(&csv, &configured_src_lang, &payload.startup)?;
+            if rep > 0 {
+                obj.data = serialized_file::build_text_asset(&obj.name, &patched);
+                if let Ok(saved) = res_doc.save(Some(orig_len)) {
+                    save_staged(&rel_res_assets, &saved)?;
+                    total_strings += rep;
+                }
+            }
+        }
+    }
+
+    {
+        let jp_static_orig = fs::read(&jp_static_path).map_err(|e| e.to_string())?;
+        let mut static_bundle = unity_bundle::unpack(&jp_static_orig)?;
+        let mut static_doc =
+            serialized_file::SerializedFileDoc::parse(std::mem::take(&mut static_bundle.nodes[0].data))?;
+        let mut static_dirty = false;
+        if !payload.startup.is_empty() && !cfg.startup_static_asset.is_empty() {
+            if let Some(obj) = static_doc
+                .objects
+                .iter_mut()
+                .find(|o| o.class_id == 49 && o.name == cfg.startup_static_asset)
+            {
+                let csv = serialized_file::read_text_asset_script(&obj.data);
+                let (patched, _, rep) =
+                    csv_lang::patch_built_in_lang_csv_for(&csv, &configured_src_lang, &payload.startup)?;
+                if rep > 0 {
+                    obj.data = serialized_file::build_text_asset(&obj.name, &patched);
+                    total_strings += rep;
+                    static_dirty = true;
+                }
+            }
+        }
+        if !font_map.is_empty() {
+            for f_obj in static_doc.objects.iter_mut().filter(|o| o.class_id == 128) {
+                let base_slot = f_obj.name.strip_suffix("_origin").unwrap_or(&f_obj.name);
+                if let Some(font_file) = cfg.font_file_for_slot_name(base_slot) {
+                    if let Some(bytes) = font_map.get(font_file) {
+                        f_obj.data = serialized_file::replace_font_data(&f_obj.data, bytes);
+                        static_dirty = true;
+                    }
+                }
+            }
+            for sdf_obj in static_doc.objects.iter_mut().filter(|o| {
+                o.class_id == 114
+                    && matches!(o.name.as_str(), "sdf_a00" | "sdf_b00" | "sdf_c00" | "ast_b00_origin_SDF")
+            }) {
+                if let Ok(cleared) = serialized_file::clear_tmp_character_table(&sdf_obj.data) {
+                    sdf_obj.data = cleared;
+                    static_dirty = true;
+                }
+            }
+        }
+        if static_dirty {
+            static_bundle.nodes[0].data = static_doc.save(None)?;
+            drop(static_doc);
+            let new_static = unity_bundle::repack_fixed_slot(&static_bundle, &jp_static_orig, 131072, false)?;
+            drop(static_bundle);
+            drop(jp_static_orig);
+            let sp_s = save_staged(&rel_static, &new_static)?;
+            drop(new_static);
+            let errs = static_mf.verify_pack_file(&sp_s)?;
+            if !errs.is_empty() {
+                return Err(format!("Staged static_package failed verification: {}", errs.join("; ")));
+            }
+        }
+    }
+    drop(static_mf);
+
+    // 3. default_package fonts, TMP SDFs, and StaticText (2-worker bounded scope)
+    on_prog(0.72, "[3/4] Patching default_package fonts, TMP SDFs, and StaticText...");
+    let plan_items: Vec<(&String, &Vec<SegTask>)> = pack_plans.iter().collect();
+    let worker_results: Result<Vec<(bool, usize, Vec<String>)>, String> = std::thread::scope(|scope| {
+        let mut all_out = Vec::with_capacity(plan_items.len());
+        for chunk in plan_items.chunks(2) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for &(rel_pack, segs) in chunk {
+                let data_dir_r = &data_dir;
+                let stage_dir_r = &stage_data_root;
+                let cfg_r = &cfg;
+                let st_path_r = resolved_static_text.as_str();
+                let font_map_r = &font_map;
+                let payload_r = &payload;
+                let upd_mf_r = &default_upd_mf;
+                let bi_mf_r = default_builtin_mf.as_ref();
+                handles.push(scope.spawn(move || -> Result<(bool, usize, Vec<String>), String> {
+                    let mut logs = Vec::new();
+                    let mut st_replaced_here = 0usize;
+                    let orig_pack_path = safe_stage_path(data_dir_r, rel_pack)?;
+                    let mut out_pack = fs::read(&orig_pack_path).map_err(|e| e.to_string())?;
+                    let mut has_upd = false;
+                    let mut has_builtin = false;
+                    let mut pack_dirty = false;
+
+                    for seg in segs {
+                        if seg.is_update { has_upd = true; } else { has_builtin = true; }
+                        let orig_seg = out_pack[seg.offset..seg.offset + seg.size].to_vec();
+                        let mut ub = unity_bundle::unpack(&orig_seg)?;
+                        let mut cab_doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                        let ap = seg.asset_path.as_str();
+                        let mut already_packed: Option<Vec<u8>> = None;
+                        let mut seg_dirty = false;
+
+                        if let Some(font_file) = cfg_r.font_file_for_asset_path(ap) {
+                            if let Some(bytes) = font_map_r.get(font_file) {
+                                if let Some(f) = cab_doc.objects.iter_mut().find(|o| o.class_id == 128) {
+                                    f.data = serialized_file::replace_font_data(&f.data, bytes);
+                                    seg_dirty = true;
+                                }
+                            }
+                        } else if cfg_r.is_sdf_asset(ap) && !font_map_r.is_empty() {
+                            if let Some(sdf) = cab_doc.objects.iter_mut().find(|o| o.class_id == 114) {
+                                sdf.data = serialized_file::clear_tmp_character_table(&sdf.data)?;
+                                seg_dirty = true;
+                            }
+                        } else if cfg_r.is_static_text_asset(st_path_r, ap) && !payload_r.static_ui.is_empty() {
+                            if let Some(st_idx) = cab_doc.objects.iter().position(|o| o.class_id == 114) {
+                                let orig_st_data = cab_doc.objects[st_idx].data.clone();
+                                let orig_pairs = serialized_file::read_static_text_pairs(&orig_st_data);
+                                let mut ranked: Vec<(u8, isize, String, String)> = payload_r
+                                    .static_ui
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        let ov = orig_pairs.get(k)?;
+                                        let compact = v.replace('\u{200b}', "");
+                                        if compact == *ov { return None; }
+                                        let base = payload_r.static_ui_en.get(k).unwrap_or(ov);
+                                        let tier: u8 = if ov.starts_with("jp") || ov.len() > 120 { 1 } else { 0 };
+                                        Some((tier, compact.len() as isize - base.len() as isize, k.clone(), compact))
+                                    })
+                                    .collect();
+                                ranked.sort_by_key(|(tier, delta, _, _)| (*tier, *delta));
+
+                                let mut try_pack = |count: usize, optimal: bool| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
+                                    let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
+                                    for (_, _, k, v) in ranked.iter().take(count) {
+                                        sub_map.insert(k.clone(), v.clone());
+                                    }
+                                    let (patched_st, _, rep) =
+                                        serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                    cab_doc.objects[st_idx].data = patched_st;
+                                    ub.nodes[0].data = cab_doc.save(None)?;
+                                    let single_blk = ub.nodes[0].data.len().max(131072);
+                                    Ok(unity_bundle::repack_fixed_slot_opts(&ub, &orig_seg, single_blk, optimal, false, false)
+                                        .ok()
+                                        .map(|packed| (count, rep, packed)))
+                                };
+
+                                let mut best_packed: Option<(usize, usize, Vec<u8>)> = None;
+                                let mut lo = 0usize;
+                                let mut hi = ranked.len();
+                                if let Some(all_fast) = try_pack(ranked.len(), false)? {
+                                    best_packed = Some(all_fast);
+                                    lo = ranked.len() + 1;
+                                } else {
+                                    let (mut flo, mut fhi) = (0usize, ranked.len());
+                                    while flo <= fhi {
+                                        let mid = (flo + fhi) / 2;
+                                        if let Some(hit) = try_pack(mid, false)? {
+                                            best_packed = Some(hit);
+                                            lo = mid + 1;
+                                            flo = mid + 1;
+                                        } else if mid == 0 {
+                                            break;
+                                        } else {
+                                            fhi = mid - 1;
+                                        }
+                                    }
+                                }
+                                while lo <= hi {
+                                    let mid = (lo + hi) / 2;
+                                    if let Some(hit) = try_pack(mid, true)? {
+                                        best_packed = Some(hit);
+                                        lo = mid + 1;
+                                    } else if mid == 0 {
+                                        break;
+                                    } else {
+                                        hi = mid - 1;
+                                    }
+                                }
+                                if let Some((th_cnt, rep, packed)) = best_packed {
+                                    let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
+                                    for (_, _, k, v) in ranked.iter().take(th_cnt) { sub_map.insert(k.clone(), v.clone()); }
+                                    let (patched_st, _, _) = serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                    cab_doc.objects[st_idx].data = patched_st;
+                                    ub.nodes[0].data = cab_doc.save(None)?;
+                                    let nr = vec![(0i64, ub.nodes[0].data.len() as i64, ub.nodes[0].flags, ub.nodes[0].name.clone())];
+                                    unity_bundle::verify_repacked_roundtrip(&packed, &ub.nodes[0].data, &nr)?;
+                                    st_replaced_here += rep;
+                                    logs.push(format!("StaticText: {th_cnt} target + {} fallback ({rep}/{})", rep.saturating_sub(th_cnt), orig_pairs.len()));
+                                    already_packed = Some(packed);
+                                    seg_dirty = true;
+                                }
+                            }
+                        }
+
+                        if seg_dirty {
+                            let new_seg = match already_packed {
+                                Some(seg_bytes) => seg_bytes,
+                                None => {
+                                    ub.nodes[0].data = cab_doc.save(None)?;
+                                    unity_bundle::repack_fixed_slot(&ub, &orig_seg, 131072, false)?
+                                }
+                            };
+                            out_pack[seg.offset..seg.offset + new_seg.len()].copy_from_slice(&new_seg);
+                            pack_dirty = true;
+                        }
+                    }
+
+                    if !pack_dirty {
+                        return Ok((false, 0, logs));
+                    }
+                    let sp = safe_stage_path(stage_dir_r, rel_pack)?;
+                    write_staged_atomic(&sp, &out_pack)?;
+                    drop(out_pack);
+                    if has_upd {
+                        let errs = upd_mf_r.verify_pack_file(&sp)?;
+                        if !errs.is_empty() {
+                            return Err(format!("Staged {rel_pack} (update) failed verification: {}", errs.join("; ")));
+                        }
+                    }
+                    if has_builtin {
+                        if let Some(b_mf) = bi_mf_r {
+                            let errs = b_mf.verify_pack_file(&sp)?;
+                            if !errs.is_empty() {
+                                return Err(format!("Staged {rel_pack} (builtin) failed verification: {}", errs.join("; ")));
+                            }
+                        }
+                    }
+                    logs.push(format!("{rel_pack} ({} segs) -> CRC32 & size OK", segs.len()));
+                    Ok((true, st_replaced_here, logs))
+                }));
+            }
+            for h in handles {
+                let item = h.join().map_err(|_| "Worker thread panicked during default_package patch".to_string())??;
+                all_out.push(item);
+            }
+        }
+        Ok(all_out)
+    });
+
+    for (did_stage, rep_cnt, logs) in worker_results? {
+        if did_stage {
+            staged_count += 1;
+            total_strings += rep_cnt;
+        }
+        for ln in logs {
+            on_prog(0.90, &ln);
+        }
+    }
+
+    on_prog(1.0, &format!("[4/4] Staged {staged_count} verified YooAsset 2.3.1 file(s) ({total_strings} strings)."));
+    Ok((staged_count, total_strings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yooasset_driver_config_and_classifies_categories() {
+        let cfg: YooAssetConfig = serde_json::from_str(r#"{
+            "engine": "yooasset_v231",
+            "vstring_package": "raw_base_package",
+            "vstring_path_key": 1,
+            "table_package": "raw_streaming_package",
+            "table_asset_path": "Assets/ResourcesAssets/Config/NewTableMMap/table_data.bytes",
+            "default_package": "default_package",
+            "static_package": "static_package",
+            "static_text_path": "Assets/ResourcesLang/kr/UI/StaticText/ast_staticTextKeyConfig.asset",
+            "sdf_asset_paths": ["Assets/ResourcesLang/kr/UI/FontAsset/sdf_a00.asset"],
+            "font_slots": [{
+                "slot_name": "a00",
+                "font_file": "pack/fonts/a00.ttf",
+                "default_asset_paths": ["Assets/ResourcesLang/kr/UI/Font/a00.otf"]
+            }]
+        }"#).unwrap();
+        assert_eq!(cfg.effective_source_lang(None), "ko");
+        assert_eq!(cfg.font_file_for_slot_name("a00"), Some("pack/fonts/a00.ttf"));
+        assert_eq!(cfg.font_file_for_asset_path("Assets/ResourcesLang/kr/UI/Font/a00.otf"), Some("pack/fonts/a00.ttf"));
+        assert!(cfg.is_sdf_asset("Assets/ResourcesLang/kr/UI/FontAsset/sdf_a00.asset"));
+        assert_eq!(classify_entry(&[], "static_ui", &[]), "01_ui_system");
+        assert_eq!(classify_entry(&[], "gameplay", &["story_main".into()]), "02_story_dialogue");
+        assert_eq!(classify_entry(&[], "gameplay", &["random_tbl".into()]), "03_misc_other");
+    }
+
+    #[test]
+    fn resolves_table_lang_aliases() {
+        let mut langs = BTreeMap::new();
+        langs.insert("jp".to_string(), BTreeMap::new());
+        langs.insert("ko".to_string(), BTreeMap::new());
+        langs.insert("zh-tw".to_string(), BTreeMap::new());
+        assert_eq!(resolve_table_lang_key(&langs, "ja").unwrap().0, "jp");
+        assert_eq!(resolve_table_lang_key(&langs, "kr").unwrap().0, "ko");
+        assert_eq!(resolve_table_lang_key(&langs, "tw").unwrap().0, "zh-tw");
+    }
 }
