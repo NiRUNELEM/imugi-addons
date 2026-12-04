@@ -135,7 +135,7 @@ pub fn recover_keys_from_pack_file(path: &Path) -> Result<Vec<u8>, String> {
         .len() as usize;
     let n_periods = total_len / PERIOD;
     if n_periods < 8 {
-        return Err(format!("Pack too small for key recovery ({total_len} bytes)"));
+        return Err(format!("Pack too small to derive period table ({total_len} bytes)"));
     }
     let mut hdr8 = [0u8; 8];
     f.read_exact(&mut hdr8)

@@ -14,7 +14,7 @@
   "cover_file": "cover.png",
   "icon_file": "icon.png",
   "exe_rel": "bin/imugi-toolkit.exe",
-  "exe_sha256": "e182317b952d7d2a05ca7a408616bbb41ffc26e7fa387918b30be2555a20b762",
+  "exe_sha256": "fc9603697fff4f75154a2074b6ed415cda1b28692a5da3d74773570266760552",
   "actions": [
     {
       "id": "probe",

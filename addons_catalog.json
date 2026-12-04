@@ -18,9 +18,9 @@
       "cover_file": "assets/imugi-toolkit-cover.png",
       "icon_file": "assets/imugi-toolkit-icon.png",
       "exe_rel": "bin/imugi-toolkit.exe",
-      "exe_sha256": "e182317b952d7d2a05ca7a408616bbb41ffc26e7fa387918b30be2555a20b762",
+      "exe_sha256": "fc9603697fff4f75154a2074b6ed415cda1b28692a5da3d74773570266760552",
       "bundle_url": "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v1.0.0/imugi-toolkit-v1.0.0.imugi-addon.zip",
-      "bundle_sha256": "d0a7fd7ea8a7ea14be416dae9e1200a42e5f482815d682c13190f12ecf3d7e6f",
+      "bundle_sha256": "02a8c2089450669c0e8435c671ed2796a5ce83074a716f03ddf8ae7ef35e7f3d",
       "actions": [
         {
           "id": "probe",
