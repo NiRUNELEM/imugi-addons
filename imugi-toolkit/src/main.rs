@@ -239,18 +239,21 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let eff_master = if !master_path.as_os_str().is_empty() {
-                master_path
+            let eff_master: Option<PathBuf> = if !master_path.as_os_str().is_empty() && master_path.is_file() {
+                Some(master_path)
             } else if !pack_dir.as_os_str().is_empty() {
                 let nested = pack_dir.join("pack").join("translation_master.json");
-                if nested.is_file() { nested } else { pack_dir.join("translation_master.json") }
+                let direct = pack_dir.join("translation_master.json");
+                if nested.is_file() { Some(nested) } else if direct.is_file() { Some(direct) } else { None }
             } else {
-                return Err("--master or --pack-dir containing translation_master.json is required".into());
+                None
             };
             let eff_pack_dir = if !pack_dir.as_os_str().is_empty() {
                 pack_dir
+            } else if let Some(ref mp) = eff_master {
+                mp.parent().map(PathBuf::from).unwrap_or_default()
             } else {
-                eff_master.parent().map(PathBuf::from).unwrap_or_default()
+                return Err("--master or --pack-dir is required".into());
             };
             std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
             let resolved_eng = engines::resolve_engine(&game_dir, &engine)?;
@@ -259,7 +262,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 let (fn_cnt, st_cnt) = engines::yooasset::build_patch(
                     &game_dir,
                     &eff_pack_dir,
-                    &eff_master,
+                    eff_master.as_deref(),
                     &out_path,
                     &target_lang,
                     driver_config_path.as_deref(),
@@ -267,10 +270,14 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 )?;
                 (resolved_eng, fn_cnt, st_cnt)
             } else {
-                let raw_master = std::fs::read_to_string(&eff_master)
-                    .map_err(|e| format!("Read master {}: {e}", eff_master.display()))?;
-                let master: crate::schema::MasterDocument = serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
-                    .map_err(|e| format!("Parse master {}: {e}", eff_master.display()))?;
+                let master: crate::schema::MasterDocument = if let Some(mp) = eff_master {
+                    let raw_master = std::fs::read_to_string(&mp)
+                        .map_err(|e| format!("Read master {}: {e}", mp.display()))?;
+                    serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
+                        .map_err(|e| format!("Parse master {}: {e}", mp.display()))?
+                } else {
+                    engines::build_master_from_overlay(&game_dir, &eff_pack_dir, &resolved_eng, &source_lang, &mut cb)?
+                };
                 engines::build_engine_overrides(
                     &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &out_path, &mut cb,
                 )?

@@ -110,4 +110,6 @@ When applying a patch, Imugi Hub invokes the verified add-on binary in an isolat
 ```
 
 - The add-on must only write patched output files under `--out-dir` using paths relative to `--game-dir` (for example, `<staging>/<data_dir_name>/...`).
+- **Master Pack mode (`--master <path>` present):** Read `translation_master.json` (plus optional fonts/assets under `--pack-dir`) and stage patched files for the live game build.
+- **Cross-Build Overlay Conversion mode (`--master` omitted):** When a user confirms converting an older pre-built overlay pack (`pack/override/`) onto a newer game build, Imugi Hub passes `--pack-dir <override_dir>` without `--master`. The add-on extracts translations (and fitting assets/fonts) from `--pack-dir`, matches them against `--game-dir`, and stages clean build-matched files under `--out-dir`.
 - Imugi Hub validates every staged file against its extension allowlist (blocking executables, DLLs, symlinks, and traversal paths), creates SHA-256 backups of the originals, commits the staged files atomically, and handles Restore independently.

@@ -84,6 +84,57 @@ pub fn run_extract_engine(
     Ok(doc)
 }
 
+/// Converts an older binary/file overlay directory into an in-memory `MasterDocument`
+/// matched by entry key against the live game (for RPG Maker MV/MZ and Godot CSV/JSON).
+pub fn build_master_from_overlay(
+    game_dir: &Path,
+    pack_dir: &Path,
+    resolved_engine: &str,
+    source_lang: &str,
+    on_prog: &mut dyn FnMut(f32, &str),
+) -> Result<MasterDocument, String> {
+    let ov_root = if pack_dir.join("override").is_dir() {
+        pack_dir.join("override")
+    } else if pack_dir.join("pack").join("override").is_dir() {
+        pack_dir.join("pack").join("override")
+    } else {
+        pack_dir.to_path_buf()
+    };
+    on_prog(0.15, "Extracting translations from older overlay pack...");
+    let (ov_entries, live_entries) = match resolved_engine {
+        "rpgmaker_mv_mz" => (
+            rpgmaker::extract(&ov_root, &mut |_, _| {})?.0,
+            rpgmaker::extract(game_dir, &mut |_, _| {})?.0,
+        ),
+        "godot_csv_json" => (
+            godot_json::extract(&ov_root, source_lang, &mut |_, _| {})?.0,
+            godot_json::extract(game_dir, source_lang, &mut |_, _| {})?.0,
+        ),
+        other => return Err(format!("Cross-build overlay conversion is not supported for engine '{other}'")),
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    for (k, live_e) in live_entries {
+        if let Some(ov_e) = ov_entries.get(&k) {
+            if !ov_e.origin.trim().is_empty() && ov_e.origin != live_e.origin {
+                entries.insert(k, crate::schema::MasterEntry {
+                    source: live_e.origin,
+                    target: ov_e.origin.clone(),
+                    kind: live_e.kind,
+                    category: live_e.category,
+                    hash: live_e.hash,
+                });
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err("No matching translations could be extracted from the older overlay pack".into());
+    }
+    Ok(MasterDocument {
+        format: "imugi-master-v2".into(),
+        entries,
+    })
+}
+
 pub fn build_engine_overrides(
     game_dir: &Path,
     engine_opt: &str,

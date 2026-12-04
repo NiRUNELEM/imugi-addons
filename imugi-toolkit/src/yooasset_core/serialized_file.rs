@@ -249,6 +249,30 @@ impl SerializedFileDoc {
     }
 }
 
+pub fn extract_font_data(font_obj_data: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut p = 0usize;
+    let name = read_aligned_string(font_obj_data, &mut p);
+    if p + 56 > font_obj_data.len() {
+        return None;
+    }
+    p += 52;
+    let rect_count = read_i32_le(font_obj_data, p).max(0) as usize;
+    p = p.checked_add(4 + rect_count.checked_mul(44)?)?;
+    if p + 4 > font_obj_data.len() {
+        return None;
+    }
+    let kern_count = read_i32_le(font_obj_data, p).max(0) as usize;
+    p = p.checked_add(4 + kern_count.checked_mul(8)?)?.checked_add(4)?;
+    if p + 4 > font_obj_data.len() {
+        return None;
+    }
+    let fd_len = read_i32_le(font_obj_data, p).max(0) as usize;
+    if fd_len == 0 || p + 4 + fd_len > font_obj_data.len() {
+        return None;
+    }
+    Some((name, font_obj_data[p + 4..p + 4 + fd_len].to_vec()))
+}
+
 pub fn replace_font_data(jp_font_obj_data: &[u8], new_font_bytes: &[u8]) -> Vec<u8> {
     let mut p = 0usize;
     let _ = read_aligned_string(jp_font_obj_data, &mut p); // m_Name

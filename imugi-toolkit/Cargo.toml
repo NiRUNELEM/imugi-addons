@@ -1,6 +1,6 @@
 [package]
 name = "imugi-toolkit"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Imugi Toolkit — Multi-engine localization toolkit and patcher add-on (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) for Imugi Hub"
 
