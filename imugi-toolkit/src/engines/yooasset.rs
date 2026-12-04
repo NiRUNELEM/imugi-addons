@@ -182,28 +182,48 @@ fn is_yoo_data_dir(dir: &Path) -> bool {
 }
 
 fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str>) -> Option<(PathBuf, String, PathBuf)> {
+    // 1. Check explicit preferred `*_Data` child folder (driver_config or IMUGI_DATA_DIR_NAME) first.
+    let env_pref = std::env::var("IMUGI_DATA_DIR_NAME").ok();
+    for pref in preferred_name.into_iter().chain(env_pref.as_deref()) {
+        let trimmed = pref.trim();
+        if !trimmed.is_empty() {
+            let cand = game_dir.join(trimmed);
+            if is_yoo_data_dir(&cand) {
+                let exe = format!("{}.exe", trimmed.trim_end_matches("_Data"));
+                return Some((cand, exe, PathBuf::from(trimmed)));
+            }
+        }
+    }
+    // 2. Scan `*_Data` child folders before treating `game_dir` itself as a data folder.
+    if let Ok(rd) = fs::read_dir(game_dir) {
+        let mut fallback: Option<(PathBuf, String, PathBuf)> = None;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.ends_with("_Data") && is_yoo_data_dir(&p) {
+                    let exe = format!("{}.exe", name.trim_end_matches("_Data"));
+                    let item = (p.clone(), exe, PathBuf::from(name));
+                    if p.join("StreamingAssets").join(".res").is_dir()
+                        || p.join("StreamingAssets").join("yoo").is_dir()
+                    {
+                        return Some(item);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(item);
+                    }
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+    // 3. Only treat `game_dir` itself as a data dir if caller passed the `*_Data` folder directly.
     if is_yoo_data_dir(game_dir) {
         let name = game_dir.file_name().and_then(|n| n.to_str()).unwrap_or("Game_Data");
         let exe = format!("{}.exe", name.trim_end_matches("_Data"));
         return Some((game_dir.to_path_buf(), exe, PathBuf::new()));
-    }
-    if let Some(pref) = preferred_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let cand = game_dir.join(pref);
-        if is_yoo_data_dir(&cand) {
-            let exe = format!("{}.exe", pref.trim_end_matches("_Data"));
-            return Some((cand, exe, PathBuf::from(pref)));
-        }
-    }
-    let rd = fs::read_dir(game_dir).ok()?;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.is_dir() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.ends_with("_Data") && is_yoo_data_dir(&p) {
-                let exe = format!("{}.exe", name.trim_end_matches("_Data"));
-                return Some((p, exe, PathBuf::from(name)));
-            }
-        }
     }
     None
 }
@@ -1370,5 +1390,18 @@ mod tests {
         assert_eq!(resolve_table_lang_key(&langs, "ja").unwrap().0, "jp");
         assert_eq!(resolve_table_lang_key(&langs, "kr").unwrap().0, "ko");
         assert_eq!(resolve_table_lang_key(&langs, "tw").unwrap().0, "zh-tw");
+    }
+
+    #[test]
+    fn prefers_data_child_folder_even_when_stray_res_exists_in_game_root() {
+        let tmp = std::env::temp_dir().join("imugi_tk_yoo_locate_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".res").join("static_package")).unwrap();
+        fs::create_dir_all(tmp.join("AzurPromiliaJP_Data").join("StreamingAssets").join(".res")).unwrap();
+        let (data_dir, exe, rel) = locate_unity_data_dir(&tmp, None).expect("must locate *_Data child");
+        assert_eq!(data_dir, tmp.join("AzurPromiliaJP_Data"));
+        assert_eq!(exe, "AzurPromiliaJP.exe");
+        assert_eq!(rel, PathBuf::from("AzurPromiliaJP_Data"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
