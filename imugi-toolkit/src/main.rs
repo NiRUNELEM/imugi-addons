@@ -1,0 +1,225 @@
+mod engines;
+mod migrate;
+mod pack_builder;
+mod schema;
+
+use crate::pack_builder::PackBuildArgs;
+use crate::schema::{emit_progress, ToolCapabilities, CLI_SPEC_VERSION, TOOL_ID, TOOL_VERSION};
+use std::env;
+use std::path::PathBuf;
+use std::process;
+
+fn run_cli(args: &[String]) -> Result<(), String> {
+    let cmd = args[1].as_str();
+    let mut game_dir = PathBuf::new();
+    let mut out_path = PathBuf::new();
+    let mut extracted_path = PathBuf::new();
+    let mut master_path = PathBuf::new();
+    let mut overlay_path: Option<PathBuf> = None;
+    let mut errors_path: Option<PathBuf> = None;
+    let mut imugi_hub_path: Option<PathBuf> = None;
+    let mut engine = "auto".to_string();
+    let mut profile_id: Option<String> = None;
+    let mut source_lang = "jp".to_string();
+    let mut target_lang = "th".to_string();
+    let mut pack_id = String::new();
+    let mut pack_name = String::new();
+    let mut author = "NiRU".to_string();
+    let mut target_instance = String::new();
+    let mut game_exe = String::new();
+    let mut server = "GLOBAL".to_string();
+    let mut pack_version = "1.0.0".to_string();
+    let mut game_version = "1.0".to_string();
+    let mut supported_builds: Vec<String> = Vec::new();
+    let mut json_progress = false;
+    let mut prune_legacy = false;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--game-dir" if i + 1 < args.len() => { game_dir = PathBuf::from(&args[i + 1]); i += 2; }
+            "--out" if i + 1 < args.len() => { out_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--extracted" if i + 1 < args.len() => { extracted_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--master" if i + 1 < args.len() => { master_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--in" if i + 1 < args.len() => { overlay_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--errors" if i + 1 < args.len() => { errors_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--imugi-hub" | "--imugi-tools" if i + 1 < args.len() => { imugi_hub_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--engine" if i + 1 < args.len() => { engine = args[i + 1].clone(); i += 2; }
+            "--profile" if i + 1 < args.len() => { profile_id = Some(args[i + 1].clone()); i += 2; }
+            "--source-lang" if i + 1 < args.len() => { source_lang = args[i + 1].clone(); i += 2; }
+            "--lang" | "--target-lang" if i + 1 < args.len() => { target_lang = args[i + 1].clone(); i += 2; }
+            "--id" if i + 1 < args.len() => { pack_id = args[i + 1].clone(); i += 2; }
+            "--name" if i + 1 < args.len() => { pack_name = args[i + 1].clone(); i += 2; }
+            "--author" if i + 1 < args.len() => { author = args[i + 1].clone(); i += 2; }
+            "--target-instance" if i + 1 < args.len() => { target_instance = args[i + 1].clone(); i += 2; }
+            "--game-exe" if i + 1 < args.len() => { game_exe = args[i + 1].clone(); i += 2; }
+            "--server" if i + 1 < args.len() => { server = args[i + 1].clone(); i += 2; }
+            "--pack-version" if i + 1 < args.len() => { pack_version = args[i + 1].clone(); i += 2; }
+            "--game-version" if i + 1 < args.len() => { game_version = args[i + 1].clone(); i += 2; }
+            "--supported-builds" if i + 1 < args.len() => {
+                supported_builds = args[i + 1].split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                i += 2;
+            }
+            "--json-progress" => { json_progress = true; i += 1; }
+            "--prune-legacy" => { prune_legacy = true; i += 1; }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+    }
+
+    match cmd {
+        "capabilities" => {
+            let cap = ToolCapabilities {
+                tool_id: TOOL_ID.into(),
+                version: TOOL_VERSION.into(),
+                cli_spec: CLI_SPEC_VERSION.into(),
+                has_gui: false,
+                engines: engines::SUPPORTED_ENGINES.iter().map(|s| (*s).to_string()).collect(),
+            };
+            println!("{}", serde_json::to_string_pretty(&cap).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "probe" => {
+            if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
+            let res = engines::probe_auto(&game_dir);
+            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "extract" => {
+            if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
+            if out_path.as_os_str().is_empty() { out_path = PathBuf::from("origin.json"); }
+            let mut cb = |p: f32, m: &str| emit_progress(json_progress, p, m);
+            let doc = engines::run_extract_engine(
+                &game_dir, &engine, profile_id.as_deref(), &source_lang, &out_path, imugi_hub_path.as_deref(), &mut cb,
+            )?;
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "engine": doc.engine, "unique_strings": doc.unique_strings,
+                    "game_version": doc.raw_base_version, "out": out_path.display().to_string(),
+                }));
+            } else {
+                println!("Done: {} strings ({}) -> {}", doc.unique_strings, doc.engine, out_path.display());
+            }
+            Ok(())
+        }
+        "migrate" => {
+            if extracted_path.as_os_str().is_empty() { return Err("--extracted <origin.json> required".into()); }
+            if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
+            if out_path.as_os_str().is_empty() { out_path = PathBuf::from("delta.jsonl"); }
+            emit_progress(json_progress, 0.25, "Migrating translations across builds...");
+            let rep = migrate::run_migrate(&extracted_path, &master_path, overlay_path.as_deref(), &out_path, !prune_legacy)?;
+            let summary = format!(
+                "Migrated {}/{} (exact={}, source={}, overlay={}, rejected={}) | delta={} -> {}",
+                rep.carried_exact + rep.carried_by_source + rep.carried_overlay,
+                rep.total_translatable, rep.carried_exact, rep.carried_by_source,
+                rep.carried_overlay, rep.overlay_rejected, rep.untranslated_delta, out_path.display()
+            );
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "summary": summary,
+                    "total_translatable": rep.total_translatable,
+                    "carried_exact": rep.carried_exact,
+                    "carried_by_source": rep.carried_by_source,
+                    "carried_overlay": rep.carried_overlay,
+                    "overlay_rejected": rep.overlay_rejected,
+                    "untranslated_delta": rep.untranslated_delta,
+                    "final_master_entries": rep.final_master_entries,
+                    "out": out_path.display().to_string(),
+                }));
+            } else {
+                println!("{summary} | master={} (legacy={})", rep.final_master_entries, rep.legacy_retained);
+            }
+            Ok(())
+        }
+        "merge" => {
+            let Some(ref in_p) = overlay_path else { return Err("--in <delta_done.jsonl> required".into()); };
+            if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
+            emit_progress(json_progress, 0.30, "Validating & merging translated delta...");
+            let rep = migrate::run_merge(in_p, &master_path, errors_path.as_deref())?;
+            let summary = format!(
+                "Merged {} entry/entries (rejected={}) -> master total {}",
+                rep.accepted, rep.rejected, rep.final_master_entries
+            );
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "summary": summary,
+                    "accepted": rep.accepted, "rejected": rep.rejected,
+                    "final_master_entries": rep.final_master_entries,
+                }));
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
+        "audit" => {
+            if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
+            emit_progress(json_progress, 0.35, "Auditing translation_master.json quality gates...");
+            let rep = migrate::run_audit(&master_path)?;
+            let summary = format!(
+                "Audit {}: {} entries | issues={} (ascii={}, braces={}, static_zwsp={}, backticks={}, empty_tags={}, cjk={})",
+                if rep.total_issues == 0 { "PASS" } else { "FAIL" },
+                rep.total_entries, rep.total_issues,
+                rep.ascii_translated, rep.broken_braces, rep.static_ui_zwsp,
+                rep.backtick_quotes, rep.empty_richtext, rep.garbled_cjk
+            );
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "summary": summary, "pass": rep.total_issues == 0,
+                    "total_entries": rep.total_entries, "total_issues": rep.total_issues,
+                    "ascii_translated": rep.ascii_translated, "broken_braces": rep.broken_braces,
+                    "static_ui_zwsp": rep.static_ui_zwsp, "backtick_quotes": rep.backtick_quotes,
+                    "empty_richtext": rep.empty_richtext, "garbled_cjk": rep.garbled_cjk,
+                    "samples": rep.samples,
+                }));
+            } else {
+                println!("{summary}");
+                for s in &rep.samples { println!("  - {s}"); }
+            }
+            if rep.total_issues > 0 {
+                return Err(summary);
+            }
+            Ok(())
+        }
+        "build-pack" => {
+            if game_dir.as_os_str().is_empty() || master_path.as_os_str().is_empty() || out_path.as_os_str().is_empty() {
+                return Err("--game-dir, --master, and --out are required".into());
+            }
+            let p = engines::probe_auto(&game_dir);
+            let folder_lbl = game_dir.file_name().and_then(|n| n.to_str()).unwrap_or("custom-game");
+            let eff_id = if pack_id.is_empty() { format!("{folder_lbl}-{target_lang}") } else { pack_id };
+            let eff_name = if pack_name.is_empty() { format!("{folder_lbl} ({})", target_lang.to_uppercase()) } else { pack_name };
+            let eff_exe = if game_exe.is_empty() { p.executable_name } else { game_exe };
+            let eff_ver = if game_version == "1.0" && !p.game_version.is_empty() { p.game_version } else { game_version };
+            let build_args = PackBuildArgs {
+                game_dir, engine, master_path, out_path, pack_id: eff_id, name: eff_name, author,
+                target_instance_id: target_instance, game_exe: eff_exe, server,
+                source_lang, target_lang, pack_version, target_game_version: eff_ver,
+                supported_game_versions: supported_builds,
+            };
+            let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
+            let (dst, sha, files_n, strings_n) = pack_builder::build_override_mod_pack(&build_args, &mut cb)?;
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "out": dst.display().to_string(), "sha256": sha,
+                    "files": files_n, "strings": strings_n,
+                }));
+            } else {
+                println!("Built {} ({files_n} override files, {strings_n} strings, SHA-256: {sha})", dst.display());
+            }
+            Ok(())
+        }
+        _ => Err("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|build-pack> [options]".into()),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("imugi-toolkit v{TOOL_VERSION} ({CLI_SPEC_VERSION}) — headless Imugi Toolkit add-on worker");
+        eprintln!("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|build-pack> [options]");
+        process::exit(1);
+    }
+    if let Err(err) = run_cli(&args) {
+        eprintln!("Error: {err}");
+        process::exit(1);
+    }
+}

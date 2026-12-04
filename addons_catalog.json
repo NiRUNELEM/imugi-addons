@@ -1,0 +1,151 @@
+{
+  "schema_version": "imugi-addons-catalog-v1",
+  "source_name": "Imugi Add-ons",
+  "addons": [
+    {
+      "spec": "imugi-addon-v1",
+      "id": "imugi-toolkit",
+      "name": "Imugi Toolkit",
+      "addon_type": "toolkit",
+      "version": "0.3.2",
+      "author": "NiRU",
+      "description": "Multi-engine localization toolkit (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON): engine probe, text extraction, 3-tier cross-build migration, keybind-safe delta merge, translation QA audit, and v2 override pack builder",
+      "engines": [
+        "yooasset_v231",
+        "rpgmaker_mv_mz",
+        "godot_csv_json"
+      ],
+      "cover_file": "assets/imugi-toolkit-cover.png",
+      "exe_rel": "bin/imugi-toolkit.exe",
+      "exe_sha256": "bd2a44dde8b3636d6287bee1aade5815568b491a42c2f609d9fe3c7b403c8b7d",
+      "actions": [
+        {
+          "id": "probe",
+          "label": "Probe Engine",
+          "label_th": "ตรวจเอนจิน",
+          "description": "Detect game engine, build version, and recommended driver",
+          "description_th": "ตรวจสอบเอนจินเกม เวอร์ชันบิลด์ และไดรเวอร์ที่แนะนำ",
+          "args": [
+            "probe",
+            "--game-dir",
+            "{game_dir}"
+          ],
+          "primary": false
+        },
+        {
+          "id": "extract",
+          "step": 1,
+          "label": "Extract Source Text",
+          "label_th": "สกัดข้อความต้นฉบับ",
+          "description": "Extract translatable strings into workspace/origin/origin.json",
+          "description_th": "ดึงข้อความจากตัวเกมเป้าหมายออกมาเก็บที่ workspace/origin/origin.json",
+          "output_file": "origin/origin.json",
+          "args": [
+            "extract",
+            "--game-dir",
+            "{game_dir}",
+            "--profile",
+            "{instance_id}",
+            "--source-lang",
+            "{source_lang}",
+            "--out",
+            "{origin_path}",
+            "--imugi-hub",
+            "{imugi_hub_exe}",
+            "--json-progress"
+          ],
+          "primary": true
+        },
+        {
+          "id": "migrate",
+          "step": 2,
+          "label": "Migrate & Export Delta",
+          "label_th": "ย้ายคำแปลและส่งออกส่วนค้างแปล",
+          "description": "Carry over existing translations across builds and export untranslated delta_queue.jsonl",
+          "description_th": "คงคำแปลเดิมข้ามเวอร์ชันเกม แล้วส่งออกรายการค้างแปลเป็น delta_queue.jsonl",
+          "output_file": "delta/delta_queue.jsonl",
+          "args": [
+            "migrate",
+            "--extracted",
+            "{origin_path}",
+            "--master",
+            "{master_path}",
+            "--out",
+            "{delta_path}",
+            "--json-progress"
+          ],
+          "primary": false
+        },
+        {
+          "id": "merge",
+          "step": 3,
+          "label": "Merge Translated Delta",
+          "label_th": "รวมคำแปลลงชุดหลัก",
+          "description": "Validate placeholders/tags and merge delta_queue.jsonl into translation_master.json",
+          "description_th": "ตรวจความถูกต้องของแท็ก/ตัวแปร แล้วรวม delta_queue.jsonl เข้า translation_master.json",
+          "output_file": "master/translation_master.json",
+          "args": [
+            "merge",
+            "--in",
+            "{delta_path}",
+            "--master",
+            "{master_path}",
+            "--json-progress"
+          ],
+          "primary": false
+        },
+        {
+          "id": "audit",
+          "step": 4,
+          "label": "Audit Translation QA",
+          "label_th": "ตรวจคุณภาพคำแปล (QA)",
+          "description": "Verify placeholders, keybinds, static_ui byte budget, RichText tags, and leftover source text",
+          "description_th": "ตรวจตัวแปร คีย์ลัด ขีดจำกัดความยาว แท็ก RichText และข้อความต้นฉบับตกค้าง",
+          "args": [
+            "audit",
+            "--master",
+            "{master_path}",
+            "--json-progress"
+          ],
+          "primary": false
+        },
+        {
+          "id": "build-pack",
+          "step": 5,
+          "label": "Build Override Pack",
+          "label_th": "สร้างแพ็ก Override (.imugi.zip)",
+          "description": "Repack translated files for RPG Maker / Godot / JSON games into .imugi.zip",
+          "description_th": "แพ็กไฟล์แปลสำหรับเกม RPG Maker / Godot / JSON เป็น .imugi.zip",
+          "args": [
+            "build-pack",
+            "--game-dir",
+            "{game_dir}",
+            "--master",
+            "{master_path}",
+            "--out",
+            "{out_zip}",
+            "--id",
+            "{instance_id}-{target_lang}",
+            "--target-instance",
+            "{instance_id}",
+            "--game-exe",
+            "{game_exe}",
+            "--server",
+            "{server}",
+            "--source-lang",
+            "{source_lang}",
+            "--lang",
+            "{target_lang}",
+            "--author",
+            "{author}",
+            "--json-progress"
+          ],
+          "primary": false
+        }
+      ],
+      "bundle_url": "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v0.3.2/imugi-toolkit-v0.3.2.imugi-addon.zip",
+      "bundle_sha256": "a0461250f9728b6eb0a6ee7c80bcfbc64e47d5fa0524b2f47724612c65b19b49",
+      "icon_file": "assets/imugi-toolkit-icon.png"
+    }
+  ]
+}
