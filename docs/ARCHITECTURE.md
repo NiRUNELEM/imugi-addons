@@ -26,20 +26,18 @@ See [SPEC.md](../SPEC.md) for the `imugi-addon-v1` CLI specification and [Imugi 
 
 ## Planned Design Notes
 
-The designs below are scoped for upcoming checkpoints and are intentionally separated from shipped features.
-
 ### Semantic In-Place Manifest Patching
 
-**Target:** `CP-6A` — Update only touched `PackageBundle` records (`FileSize`, `FileCRC`, `FileHash`) and companion `.hash` MD5 files in YooAsset manifests instead of overwriting unrelated entries, lifting `static_ui` localization (`ast_staticTextKeyConfig.asset`) from ~29.6% to 100% cleanly and enabling multi-pack coexistence.
+**Target:** `v1.1.0-alpha.2` — Update only touched `PackageBundle` records (`FileSize`, `FileCRC`, `FileHash`) and companion `.hash` MD5 files in YooAsset manifests instead of overwriting unrelated entries, lifting `static_ui` localization (`ast_staticTextKeyConfig.asset`) from ~29.6% to 100% cleanly and enabling multi-pack coexistence.
 
 ### Real-Glyph Pixel-Width Audit
 
-**Target:** `CP-7` — Measure rendered horizontal advance widths from the target `.ttf` via `ttf-parser` (excluding zero-width combining marks) during `audit` so single-line buttons that overflow their original UI budget fail QA before release.
+**Target:** `v1.1.0-alpha.3` — Measure rendered horizontal advance widths from the target `.ttf` via `ttf-parser` (excluding zero-width combining marks) during `audit` so single-line buttons that overflow their original UI budget fail QA before release.
 
 ### Binary Font-Metric Calibration
 
-**Target:** `CP-7` — Calibrate `TMP_FontAsset` `m_FaceInfo` (`scale`, `ascentLine`, `descentLine`, `lineHeight`) and matching TTF vertical metrics directly inside the patched font binary slot at build time, eliminating 2-tier Thai mark clipping across all screens without runtime DLL hooks or brittle UI Prefab edits.
+**Target:** `v1.1.0-alpha.3` — Calibrate `TMP_FontAsset` `m_FaceInfo` (`scale`, `ascentLine`, `descentLine`, `lineHeight`) and matching TTF vertical metrics directly inside the patched font binary slot at build time, eliminating 2-tier Thai mark clipping across all screens without runtime DLL hooks or brittle UI Prefab edits.
 
 ### Declarative PNG Texture Recipes
 
-**Target:** `CP-7 / v1.2` — Ship only artist-drawn `.png` overlays and `pack/textures.json` (~2-5 MB; zero redistributed game `AssetBundle` binaries). During `build-patch`, read the live game's `Texture2D` header (`m_Width`, `m_Height`, `BC7`/`DXT5`/`RGBA32`, mipmaps), reject mismatches on `--dry-run`, encode locally, and commit via semantic manifest patching.
+**Target:** `v1.2.0` — Ship only artist-drawn `.png` overlays and `pack/textures.json` (~2-5 MB; zero redistributed game `AssetBundle` binaries). During `build-patch`, read the live game's `Texture2D` header (`m_Width`, `m_Height`, `BC7`/`DXT5`/`RGBA32`, mipmaps), reject mismatches on `--dry-run`, encode locally, and commit via semantic manifest patching.
