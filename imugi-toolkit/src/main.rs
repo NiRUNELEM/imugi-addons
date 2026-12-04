@@ -7,8 +7,38 @@ mod yooasset_core;
 use crate::pack_builder::PackBuildArgs;
 use crate::schema::{emit_progress, ToolCapabilities, CLI_SPEC_VERSION, TOOL_ID, TOOL_VERSION};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
+
+fn read_driver_config_overrides(path: Option<&Path>) -> (Option<String>, Option<String>, Vec<String>) {
+    let Some(cfg_p) = path else {
+        return (None, None, Vec::new());
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_p) else {
+        return (None, None, Vec::new());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+        return (None, None, Vec::new());
+    };
+    let eng = v
+        .get("engine")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let src_lang = v
+        .get("source_lang")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let custom_dict = v
+        .get("custom_dictionary")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    (eng, src_lang, custom_dict)
+}
 
 fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = args[1].as_str();
@@ -35,6 +65,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let mut supported_builds: Vec<String> = Vec::new();
     let mut json_progress = false;
     let mut prune_legacy = false;
+    let mut force = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -67,6 +98,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
             "--json-progress" => { json_progress = true; i += 1; }
             "--prune-legacy" => { prune_legacy = true; i += 1; }
+            "--force" => { force = true; i += 1; }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -92,15 +124,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         "extract" => {
             if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
             if out_path.as_os_str().is_empty() { out_path = PathBuf::from("origin.json"); }
-            if let Some(ref cfg_p) = driver_config_path {
-                if let Ok(raw) = std::fs::read_to_string(cfg_p) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
-                        if engine.eq_ignore_ascii_case("auto") {
-                            if let Some(e) = v.get("engine").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                                engine = e.trim().to_string();
-                            }
-                        }
-                    }
+            let (cfg_eng, _, _) = read_driver_config_overrides(driver_config_path.as_deref());
+            if engine.eq_ignore_ascii_case("auto") {
+                if let Some(e) = cfg_eng {
+                    engine = e;
                 }
             }
             let mut cb = |p: f32, m: &str| emit_progress(json_progress, p, m);
@@ -124,10 +151,10 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             emit_progress(json_progress, 0.25, "Migrating translations across builds...");
             let rep = migrate::run_migrate(&extracted_path, &master_path, overlay_path.as_deref(), &out_path, !prune_legacy)?;
             let summary = format!(
-                "Migrated {}/{} (exact={}, source={}, overlay={}, rejected={}) | delta={} -> {}",
+                "Migrated {}/{} (exact={}, source={}, overlay={}, changed={}, rejected={}) | delta={} -> {}",
                 rep.carried_exact + rep.carried_by_source + rep.carried_overlay,
                 rep.total_translatable, rep.carried_exact, rep.carried_by_source,
-                rep.carried_overlay, rep.overlay_rejected, rep.untranslated_delta, out_path.display()
+                rep.carried_overlay, rep.changed_source, rep.overlay_rejected, rep.untranslated_delta, out_path.display()
             );
             if json_progress {
                 println!("{}", serde_json::json!({
@@ -136,6 +163,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                     "carried_exact": rep.carried_exact,
                     "carried_by_source": rep.carried_by_source,
                     "carried_overlay": rep.carried_overlay,
+                    "changed_source": rep.changed_source,
                     "overlay_rejected": rep.overlay_rejected,
                     "untranslated_delta": rep.untranslated_delta,
                     "final_master_entries": rep.final_master_entries,
@@ -150,15 +178,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             let Some(ref in_p) = overlay_path else { return Err("--in <delta_done.jsonl> required".into()); };
             if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
             emit_progress(json_progress, 0.30, "Validating & merging translated delta...");
-            let rep = migrate::run_merge(in_p, &master_path, errors_path.as_deref())?;
+            let rep = migrate::run_merge(in_p, &master_path, errors_path.as_deref(), force)?;
             let summary = format!(
-                "Merged {} entry/entries (rejected={}) -> master total {}",
-                rep.accepted, rep.rejected, rep.final_master_entries
+                "Merged {} entry/entries (rejected={}, protected_skipped={}) -> master total {}",
+                rep.accepted, rep.rejected, rep.skipped_protected, rep.final_master_entries
             );
             if json_progress {
                 println!("{}", serde_json::json!({
                     "event": "done", "summary": summary,
                     "accepted": rep.accepted, "rejected": rep.rejected,
+                    "skipped_protected": rep.skipped_protected,
                     "final_master_entries": rep.final_master_entries,
                 }));
             } else {
@@ -171,11 +200,12 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             emit_progress(json_progress, 0.35, "Auditing translation_master.json quality gates...");
             let rep = migrate::run_audit(&master_path)?;
             let summary = format!(
-                "Audit {}: {} entries | issues={} (ascii={}, braces={}, static_zwsp={}, backticks={}, empty_tags={}, cjk={})",
+                "Audit {}: {} entries | issues={} (ascii={}, braces={}, static_zwsp={}, backticks={}, empty_tags={}, cjk={}, invalid_thai={}, max_bytes={})",
                 if rep.total_issues == 0 { "PASS" } else { "FAIL" },
                 rep.total_entries, rep.total_issues,
                 rep.ascii_translated, rep.broken_braces, rep.static_ui_zwsp,
-                rep.backtick_quotes, rep.empty_richtext, rep.garbled_cjk
+                rep.backtick_quotes, rep.empty_richtext, rep.garbled_cjk,
+                rep.invalid_thai, rep.max_bytes_exceeded
             );
             if json_progress {
                 println!("{}", serde_json::json!({
@@ -184,6 +214,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                     "ascii_translated": rep.ascii_translated, "broken_braces": rep.broken_braces,
                     "static_ui_zwsp": rep.static_ui_zwsp, "backtick_quotes": rep.backtick_quotes,
                     "empty_richtext": rep.empty_richtext, "garbled_cjk": rep.garbled_cjk,
+                    "invalid_thai": rep.invalid_thai, "max_bytes_exceeded": rep.max_bytes_exceeded,
                     "samples": rep.samples,
                 }));
             } else {
@@ -199,6 +230,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             if game_dir.as_os_str().is_empty() || master_path.as_os_str().is_empty() || out_path.as_os_str().is_empty() {
                 return Err("--game-dir, --master, and --out are required".into());
             }
+            let (cfg_eng, cfg_src_lang, custom_dictionary) =
+                read_driver_config_overrides(driver_config_path.as_deref());
+            if engine.eq_ignore_ascii_case("auto") {
+                if let Some(e) = cfg_eng {
+                    engine = e;
+                }
+            }
+            if let Some(sl) = cfg_src_lang {
+                source_lang = sl;
+            }
             let p = engines::probe_auto(&game_dir);
             let folder_lbl = game_dir.file_name().and_then(|n| n.to_str()).unwrap_or("custom-game");
             let eff_id = if pack_id.is_empty() { format!("{folder_lbl}-{target_lang}") } else { pack_id };
@@ -210,6 +251,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 target_instance_id: target_instance, game_exe: eff_exe, server,
                 source_lang, target_lang, pack_version, target_game_version: eff_ver,
                 supported_game_versions: supported_builds,
+                custom_dictionary,
             };
             let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
             let (dst, sha, files_n, strings_n) = pack_builder::build_override_mod_pack(&build_args, &mut cb)?;
@@ -227,17 +269,13 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             if game_dir.as_os_str().is_empty() || out_path.as_os_str().is_empty() {
                 return Err("--game-dir and --out-dir are required".into());
             }
-            if let Some(ref cfg_p) = driver_config_path {
-                if let Ok(raw) = std::fs::read_to_string(cfg_p) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
-                        if let Some(e) = v.get("engine").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                            engine = e.trim().to_string();
-                        }
-                        if let Some(sl) = v.get("source_lang").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                            source_lang = sl.trim().to_string();
-                        }
-                    }
-                }
+            let (cfg_eng, cfg_src_lang, custom_dictionary) =
+                read_driver_config_overrides(driver_config_path.as_deref());
+            if let Some(e) = cfg_eng {
+                engine = e;
+            }
+            if let Some(sl) = cfg_src_lang {
+                source_lang = sl;
             }
             let eff_master: Option<PathBuf> = if !master_path.as_os_str().is_empty() && master_path.is_file() {
                 Some(master_path)
@@ -279,7 +317,7 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                     engines::build_master_from_overlay(&game_dir, &eff_pack_dir, &resolved_eng, &source_lang, &mut cb)?
                 };
                 engines::build_engine_overrides(
-                    &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &out_path, &mut cb,
+                    &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &custom_dictionary, &out_path, &mut cb,
                 )?
             };
             let summary = format!("Staged {files_n} file(s), {strings_n} strings ({eng}) -> {}", out_path.display());

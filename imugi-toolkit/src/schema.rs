@@ -9,6 +9,7 @@ pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CLI_SPEC_VERSION: &str = "imugi-addon-v1";
 pub const ORIGIN_SCHEMA_V2: &str = "azure-imugi-origin-v2";
 pub const MASTER_FORMAT_V1: &str = "azure-imugi-master-v1";
+pub const MASTER_FORMAT_V2: &str = "imugi-master-v2";
 pub const PACK_SCHEMA_V2: &str = "imugi-mod-pack-v2";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -41,6 +42,8 @@ pub struct OriginEntry {
     pub hash: u64,
     #[serde(default)]
     pub tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -57,7 +60,7 @@ pub struct OriginDocument {
     pub origin: BTreeMap<String, OriginEntry>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct MasterEntry {
     #[serde(default = "default_kind")]
     pub kind: String,
@@ -67,6 +70,16 @@ pub struct MasterEntry {
     pub hash: u64,
     pub source: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_target: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -77,7 +90,7 @@ pub struct MasterDocument {
     pub entries: BTreeMap<String, MasterEntry>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct QueueRecord {
     pub key: String,
     #[serde(default = "default_kind")]
@@ -89,8 +102,16 @@ pub struct QueueRecord {
     pub source: String,
     #[serde(default)]
     pub target: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_target: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -122,7 +143,7 @@ pub struct ModPackMeta {
 }
 
 fn default_kind() -> String { "text".into() }
-fn default_master_fmt() -> String { MASTER_FORMAT_V1.into() }
+fn default_master_fmt() -> String { MASTER_FORMAT_V2.into() }
 
 pub fn emit_progress(json_mode: bool, pct: f32, msg: &str) {
     let clamped = pct.clamp(0.0, 1.0);

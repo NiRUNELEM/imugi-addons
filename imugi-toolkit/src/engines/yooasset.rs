@@ -70,6 +70,8 @@ pub struct YooAssetConfig {
     pub data_dir_name: Option<String>,
     #[serde(default)]
     pub category_rules: Vec<CategoryRule>,
+    #[serde(default)]
+    pub custom_dictionary: Vec<String>,
 }
 
 fn def_vstring_pkg() -> String { "raw_base_package".into() }
@@ -101,6 +103,7 @@ impl Default for YooAssetConfig {
             mmap_header_sha256: None,
             data_dir_name: None,
             category_rules: Vec::new(),
+            custom_dictionary: Vec::new(),
         }
     }
 }
@@ -673,14 +676,14 @@ pub fn extract_native(
     for (k, (hash, text, tbls)) in gp_origin {
         let tvec: Vec<String> = tbls.into_iter().collect();
         let cat = classify_entry(&cfg.category_rules, "gameplay", &tvec);
-        origin.insert(k, OriginEntry { origin: text, kind: "gameplay".into(), category: cat, hash, tables: tvec });
+        origin.insert(k, OriginEntry { origin: text, kind: "gameplay".into(), category: cat, hash, tables: tvec, max_bytes: None });
     }
     for (sk, text) in static_ui {
         let tvec = vec!["ast_staticTextKeyConfig".to_string()];
         let cat = classify_entry(&cfg.category_rules, "static_ui", &tvec);
         origin.insert(
             format!("static_ui:{sk}"),
-            OriginEntry { origin: text, kind: "static_ui".into(), category: cat, hash: 0, tables: tvec },
+            OriginEntry { origin: text, kind: "static_ui".into(), category: cat, hash: 0, tables: tvec, max_bytes: None },
         );
     }
     for (ck, (text, tbls)) in startup {
@@ -688,7 +691,7 @@ pub fn extract_native(
         let cat = classify_entry(&cfg.category_rules, "startup", &tvec);
         origin.insert(
             format!("startup:{ck}"),
-            OriginEntry { origin: text, kind: "startup".into(), category: cat, hash: 0, tables: tvec },
+            OriginEntry { origin: text, kind: "startup".into(), category: cat, hash: 0, tables: tvec, max_bytes: None },
         );
     }
     on_prog(1.0, &format!("Extracted {} YooAsset strings (Build {})", origin.len(), raw_base_ver));
@@ -709,7 +712,15 @@ fn exact_hash_from_key(k: &str, fallback: u64) -> u64 {
 }
 
 /// Streaming JSON reader for `translation_master.json` (low peak RAM).
-fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: bool) -> Result<PatchPayload, String> {
+/// Enforces dual-mode shaping: `FixedSlot` (1:1 byte-preserving, no `U+200B`, no `ำ` expansion)
+/// on `static_ui`; `FlexibleSlot` (normalization + `ำ` decomposition + word-wrap + `NBSP`)
+/// on VStringPool/table_data (`gameplay`) and startup CSV (`startup`).
+fn load_master_payload(
+    pack_dir: &Path,
+    master_path: &Path,
+    use_thai_shaper: bool,
+    custom_dictionary: &[String],
+) -> Result<PatchPayload, String> {
     #[derive(Deserialize)]
     struct StreamEntry {
         #[serde(default)]
@@ -724,27 +735,38 @@ fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: boo
     struct EntriesVisitor<'a> {
         payload: &'a mut PatchPayload,
         use_thai_shaper: bool,
+        custom_dictionary: &'a [String],
     }
     impl<'de> Visitor<'de> for EntriesVisitor<'_> {
         type Value = ();
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("master entries map") }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let fmt_text = |s: &str, strip_zwsp: bool| -> String {
-                let clean = if strip_zwsp { s.replace('\u{200B}', "") } else { s.to_string() };
-                if self.use_thai_shaper { thai_shaper::shape_thai_for_tmp(&clean) } else { clean }
+            let fmt_fixed = |s: &str| -> String {
+                if self.use_thai_shaper {
+                    thai_shaper::shape_thai_for_tmp(s)
+                } else {
+                    s.replace('\u{200B}', "")
+                }
+            };
+            let fmt_flexible = |s: &str| -> String {
+                if self.use_thai_shaper {
+                    thai_shaper::shape_thai_flexible_tmp(s, self.custom_dictionary)
+                } else {
+                    s.to_string()
+                }
             };
             while let Some((k, e)) = map.next_entry::<String, StreamEntry>()? {
                 if e.target.trim().is_empty() || e.target == e.source { continue; }
                 match e.kind.as_str() {
                     "static_ui" => if let Some(sk) = k.strip_prefix("static_ui:") {
-                        self.payload.static_ui.push((sk.to_string(), fmt_text(&e.target, true)));
+                        self.payload.static_ui.push((sk.to_string(), fmt_fixed(&e.target)));
                     },
                     "startup" => if let Some(ck) = k.strip_prefix("startup:") {
-                        self.payload.startup.insert(ck.to_string(), fmt_text(&e.target, true));
+                        self.payload.startup.insert(ck.to_string(), fmt_flexible(&e.target));
                     },
                     _ => {
                         let h = exact_hash_from_key(&k, e.hash);
-                        self.payload.gameplay_by_source.insert((h, e.source), fmt_text(&e.target, false));
+                        self.payload.gameplay_by_source.insert((h, e.source), fmt_flexible(&e.target));
                     }
                 }
             }
@@ -754,16 +776,22 @@ fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: boo
     struct EntriesSeed<'a> {
         payload: &'a mut PatchPayload,
         use_thai_shaper: bool,
+        custom_dictionary: &'a [String],
     }
     impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
         type Value = ();
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-            d.deserialize_map(EntriesVisitor { payload: self.payload, use_thai_shaper: self.use_thai_shaper })
+            d.deserialize_map(EntriesVisitor {
+                payload: self.payload,
+                use_thai_shaper: self.use_thai_shaper,
+                custom_dictionary: self.custom_dictionary,
+            })
         }
     }
     struct RootVisitor<'a> {
         payload: &'a mut PatchPayload,
         use_thai_shaper: bool,
+        custom_dictionary: &'a [String],
     }
     impl<'de> Visitor<'de> for RootVisitor<'_> {
         type Value = ();
@@ -771,7 +799,11 @@ fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: boo
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             while let Some(key) = map.next_key::<String>()? {
                 if key == "entries" {
-                    map.next_value_seed(EntriesSeed { payload: self.payload, use_thai_shaper: self.use_thai_shaper })?;
+                    map.next_value_seed(EntriesSeed {
+                        payload: self.payload,
+                        use_thai_shaper: self.use_thai_shaper,
+                        custom_dictionary: self.custom_dictionary,
+                    })?;
                 } else {
                     let _: IgnoredAny = map.next_value()?;
                 }
@@ -802,7 +834,11 @@ fn load_master_payload(pack_dir: &Path, master_path: &Path, use_thai_shaper: boo
         reader.consume(3);
     }
     let mut de = serde_json::Deserializer::from_reader(reader);
-    de.deserialize_map(RootVisitor { payload: &mut payload, use_thai_shaper })
+    de.deserialize_map(RootVisitor {
+        payload: &mut payload,
+        use_thai_shaper,
+        custom_dictionary,
+    })
         .map_err(|e| format!("Failed to parse {}: {e}", master_path.display()))?;
     Ok(payload)
 }
@@ -1076,7 +1112,7 @@ pub fn build_patch(
     let key_to_hash = jp_pool.build_key_to_hash_vec();
 
     let (mut payload, font_map) = if let Some(mp) = master_path.filter(|p| p.is_file()) {
-        (load_master_payload(pack_dir, mp, use_thai_shaper)?, load_pack_font_map(&cfg, pack_dir, mp)?)
+        (load_master_payload(pack_dir, mp, use_thai_shaper, &cfg.custom_dictionary)?, load_pack_font_map(&cfg, pack_dir, mp)?)
     } else {
         load_overlay_payload_and_fonts(
             &cfg,
@@ -1578,6 +1614,39 @@ mod tests {
         assert_eq!(data_dir, tmp.join("AzurPromiliaJP_Data"));
         assert_eq!(exe, "AzurPromiliaJP.exe");
         assert_eq!(rel, PathBuf::from("AzurPromiliaJP_Data"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_master_payload_enforces_dual_mode_shaping_and_custom_dictionary() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_tk_dual_mode_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let master_p = tmp.join("translation_master.json");
+        fs::write(&master_p, r#"{
+            "format": "imugi-master-v2",
+            "entries": {
+                "static_ui:btn_ok": { "kind": "static_ui", "source": "決定", "target": "ปำ ญุ ฐู" },
+                "0000000000000001:abcdef": { "kind": "gameplay", "hash": 1, "source": "ようこそ", "target": "ยินดีต้อนรับสู่อาซูร์โปรมีเลีย ปำ 5 ชิ้น มาก ๆ" }
+            }
+        }"#).unwrap();
+
+        let custom = vec!["อาซูร์โปรมีเลีย".to_string()];
+        let payload = load_master_payload(&tmp, &master_p, true, &custom).unwrap();
+        let (_, st_val) = payload.static_ui.iter().find(|(k, _)| k == "btn_ok").unwrap();
+        assert_eq!(st_val.len(), "ปำ ญุ ฐู".len(), "static_ui FixedSlot must preserve 1:1 byte length");
+        assert!(!st_val.contains('\u{200B}'));
+        assert!(st_val.contains("ป\u{0E33}"));
+        assert!(st_val.contains("\u{F70F}\u{0E38}"));
+        assert!(st_val.contains("\u{F700}\u{0E39}"));
+
+        let gp_val = payload.gameplay_by_source.get(&(1, "ようこそ".into())).unwrap();
+        assert!(gp_val.contains("ป\u{F711}\u{0E32}"), "gameplay FlexibleSlot must decompose ปำ: {gp_val:?}");
+        assert!(gp_val.contains('\u{200B}'), "gameplay FlexibleSlot must insert U+200B word-wrap: {gp_val:?}");
+        assert!(gp_val.contains("5\u{00A0}ช\u{0E34}\u{F706}น"), "gameplay FlexibleSlot must insert NBSP before ชิ้น: {gp_val:?}");
+        assert!(gp_val.contains("มาก\u{00A0}ๆ"), "gameplay FlexibleSlot must insert NBSP before ๆ: {gp_val:?}");
+        assert!(!gp_val.contains("อาซูร์\u{200B}โปรมีเลีย"), "custom_dictionary term must not be split: {gp_val:?}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

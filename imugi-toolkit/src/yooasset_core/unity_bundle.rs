@@ -409,15 +409,6 @@ pub fn verify_repacked_roundtrip(
     Ok(())
 }
 
-pub fn repack_fixed_slot(
-    bundle: &UnityBundleData,
-    original_segment: &[u8],
-    block_size: usize,
-    use_optimal_lz4: bool,
-) -> Result<Vec<u8>, String> {
-    repack_fixed_slot_opts(bundle, original_segment, block_size, use_optimal_lz4, true, true)
-}
-
 /// Strict repack for hybrid 2-phase binary search: never secretly falls back to slow LZ4-optimal when `use_optimal_lz4 == false`.
 pub fn repack_fixed_slot_opts(
     bundle: &UnityBundleData,

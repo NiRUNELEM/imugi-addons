@@ -3,7 +3,7 @@
   "id": "imugi-toolkit",
   "name": "Imugi Toolkit",
   "addon_type": "toolkit",
-  "version": "1.0.2",
+  "version": "1.1.0-alpha.1",
   "author": "NiRU",
   "description": "Multi-engine localization toolkit and staged patcher (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON): engine probe, native text extraction, 3-tier cross-build migration, keybind-safe delta merge, translation QA audit, v2 override pack builder, and CRC32-preserving staged patching",
   "engines": [
@@ -14,7 +14,7 @@
   "cover_file": "cover.png",
   "icon_file": "icon.png",
   "exe_rel": "bin/imugi-toolkit.exe",
-  "exe_sha256": "ba80a6b9ba70901485ccc96a9cc952e50d695bda00fe4ec32ee25ef49e703d1b",
+  "exe_sha256": "064a3b921fe09b5869c5d6ca85f9ae3bc1f172702bdde910158a1f5605d1a0b4",
   "actions": [
     {
       "id": "probe",

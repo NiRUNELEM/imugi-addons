@@ -122,6 +122,9 @@ pub fn build_master_from_overlay(
                     kind: live_e.kind,
                     category: live_e.category,
                     hash: live_e.hash,
+                    tables: live_e.tables,
+                    max_bytes: live_e.max_bytes,
+                    ..Default::default()
                 });
             }
         }
@@ -130,25 +133,27 @@ pub fn build_master_from_overlay(
         return Err("No matching translations could be extracted from the older overlay pack".into());
     }
     Ok(MasterDocument {
-        format: "imugi-master-v2".into(),
+        format: crate::schema::MASTER_FORMAT_V2.into(),
         entries,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_engine_overrides(
     game_dir: &Path,
     engine_opt: &str,
     master: &MasterDocument,
     source_lang: &str,
     target_lang: &str,
+    custom_dictionary: &[String],
     override_root: &Path,
     on_prog: &mut dyn FnMut(f32, &str),
 ) -> Result<(String, usize, usize), String> {
     let resolved = resolve_engine(game_dir, engine_opt)?;
 
     let (files, strings) = match resolved.as_str() {
-        "rpgmaker_mv_mz" => rpgmaker::build_overrides(game_dir, master, override_root, on_prog)?,
-        "godot_csv_json" => godot_json::build_overrides(game_dir, master, source_lang, target_lang, override_root, on_prog)?,
+        "rpgmaker_mv_mz" => rpgmaker::build_overrides(game_dir, master, target_lang, custom_dictionary, override_root, on_prog)?,
+        "godot_csv_json" => godot_json::build_overrides(game_dir, master, source_lang, target_lang, custom_dictionary, override_root, on_prog)?,
         "yooasset_v231" => return Err("Use build-patch for YooAsset 2.3.1 staged patching".into()),
         other => return Err(format!("Unsupported override build engine '{other}'")),
     };
