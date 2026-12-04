@@ -6,7 +6,7 @@ Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/
 
 | Add-on | Type | Version | Supported Engines | Source | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `0.3.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v0.3.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v0.3.2) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `0.4.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v0.4.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v0.4.0) |
 
 ## Imugi Toolkit Tools
 

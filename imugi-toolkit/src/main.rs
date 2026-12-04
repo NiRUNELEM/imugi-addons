@@ -12,7 +12,9 @@ use std::process;
 fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = args[1].as_str();
     let mut game_dir = PathBuf::new();
+    let mut pack_dir = PathBuf::new();
     let mut out_path = PathBuf::new();
+    let mut driver_config_path: Option<PathBuf> = None;
     let mut extracted_path = PathBuf::new();
     let mut master_path = PathBuf::new();
     let mut overlay_path: Option<PathBuf> = None;
@@ -38,7 +40,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--game-dir" if i + 1 < args.len() => { game_dir = PathBuf::from(&args[i + 1]); i += 2; }
-            "--out" if i + 1 < args.len() => { out_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--pack-dir" if i + 1 < args.len() => { pack_dir = PathBuf::from(&args[i + 1]); i += 2; }
+            "--out" | "--out-dir" if i + 1 < args.len() => { out_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--driver-config" if i + 1 < args.len() => { driver_config_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--extracted" if i + 1 < args.len() => { extracted_path = PathBuf::from(&args[i + 1]); i += 2; }
             "--master" if i + 1 < args.len() => { master_path = PathBuf::from(&args[i + 1]); i += 2; }
             "--in" if i + 1 < args.len() => { overlay_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
@@ -207,7 +211,46 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|build-pack> [options]".into()),
+        "build-patch" => {
+            if game_dir.as_os_str().is_empty() || out_path.as_os_str().is_empty() {
+                return Err("--game-dir and --out-dir are required".into());
+            }
+            if let Some(ref cfg_p) = driver_config_path {
+                if let Ok(raw) = std::fs::read_to_string(cfg_p) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+                        if let Some(e) = v.get("engine").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                            engine = e.trim().to_string();
+                        }
+                        if let Some(sl) = v.get("source_lang").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                            source_lang = sl.trim().to_string();
+                        }
+                    }
+                }
+            }
+            let eff_master = if !master_path.as_os_str().is_empty() {
+                master_path
+            } else if !pack_dir.as_os_str().is_empty() {
+                pack_dir.join("translation_master.json")
+            } else {
+                return Err("--master or --pack-dir containing translation_master.json is required".into());
+            };
+            let raw_master = std::fs::read_to_string(&eff_master)
+                .map_err(|e| format!("Read master {}: {e}", eff_master.display()))?;
+            let master: crate::schema::MasterDocument = serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("Parse master {}: {e}", eff_master.display()))?;
+            std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
+            let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
+            let (eng, files_n, strings_n) = engines::build_engine_overrides(
+                &game_dir, &engine, &master, &source_lang, &target_lang, &out_path, &mut cb,
+            )?;
+            let summary = format!("Staged {files_n} file(s), {strings_n} strings ({eng}) -> {}", out_path.display());
+            println!("{}", serde_json::json!({
+                "event": "done", "engine": eng, "files": files_n, "strings": strings_n,
+                "out": out_path.display().to_string(), "summary": summary,
+            }));
+            Ok(())
+        }
+        _ => Err("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|audit|build-pack|build-patch> [options]".into()),
     }
 }
 

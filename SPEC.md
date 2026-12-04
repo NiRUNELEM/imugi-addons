@@ -70,16 +70,37 @@ Multiple add-ons are listed inside the `addons` array; each add-on keeps its own
       "id": "imugi-toolkit",
       "name": "Imugi Toolkit",
       "addon_type": "toolkit",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "author": "NiRU",
       "spec": "imugi-addon-v1",
       "engines": ["yooasset_v231", "rpgmaker_mv_mz", "godot_csv_json"],
       "exe_rel": "bin/imugi-toolkit.exe",
       "exe_sha256": "<64-hex>",
-      "bundle_url": "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v0.3.2/imugi-toolkit-v0.3.2.imugi-addon.zip",
+      "bundle_url": "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v0.4.0/imugi-toolkit-v0.4.0.imugi-addon.zip",
       "bundle_sha256": "<64-hex>",
       "description": "..."
     }
   ]
 }
 ```
+
+## External Patcher Add-on (`package_driver: "addon"`)
+
+An Instance recipe can delegate game-specific file patching to an external add-on via:
+
+```json
+{
+  "package_driver": "addon",
+  "patcher_addon": "<addon-id>",
+  "driver_config": { "engine": "godot_csv_json" }
+}
+```
+
+When applying a patch, Imugi Hub invokes the verified add-on binary in an isolated staging directory:
+
+```text
+<addon-exe> build-patch --game-dir <dir> --pack-dir <dir> --out-dir <staging> --lang <code> [--master <path>] [--driver-config <json>]
+```
+
+- The add-on must only write patched output files under `--out-dir` using paths relative to `--game-dir`.
+- Imugi Hub validates every staged file against its extension allowlist (blocking executables, DLLs, symlinks, and traversal paths), creates SHA-256 backups of the originals, commits the staged files, and handles Restore independently.
