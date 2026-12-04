@@ -4,6 +4,8 @@
 
 คลังแคตตาล็อกและซอร์สโค้ด Add-on สำหรับ [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub)
 
+> **หมายเหตุ:** Imugi Toolkit อยู่ระหว่างการทดสอบและพัฒนา คำสั่ง CLI และโครงสร้างภายในอาจมีการปรับเปลี่ยนก่อนรุ่นเสถียร `v1.1.0`
+
 ## Add-on ที่มีในคลัง
 
 | Add-on | ประเภท | เวอร์ชัน | เอนจินที่รองรับ | ซอร์สโค้ด | Release |
@@ -24,27 +26,19 @@
 | **05. Build Override Pack** | สร้างแพ็ก `.imugi.zip` สำเร็จรูปสำหรับเกม RPG Maker / Godot / JSON |
 | **Staged Patch (`build-patch`)** | ถูกเรียกโดย Imugi Hub เพื่อสร้างไฟล์แพตช์ (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) ลงโฟลเดอร์ staging แยกส่วนก่อนสำรองและบันทึกจริง |
 
-## โครงสร้างไฟล์
+## สถาปัตยกรรม (Architecture)
 
-ซอร์สโค้ดของแต่ละ Add-on อยู่ในโฟลเดอร์ `<addon-id>/` ส่วนไฟล์แพ็ก `.imugi-addon.zip` โฮสต์อยู่บน [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases)
+- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.th.md#build-time-dual-mode-thai-shaping)** (`v1.1.0-alpha.1`) — เก็บไฟล์แปล Pure Unicode แล้วเรียงอักษรไทยตอน Build แบบ 2 โหมด (`FixedSlot` 1:1 ไบต์ vs `FlexibleSlot`) แทนการฉีด DLL ตอนรันเกม
 
-```text
-imugi-addons/
-├── README.md
-├── README.th.md
-├── SPEC.md
-├── addons_catalog.json
-└── <addon-id>/
-    ├── Cargo.toml
-    ├── addon.json
-    └── src/
-```
+แนวทางรอบถัดไป (`Semantic Manifest`, `Pixel-Width Audit`, `Font Metric Calibration`, `PNG Texture Recipes`) แยกไว้ใน [Planned Design Notes](docs/ARCHITECTURE.th.md#planned-design-notes)
 
-ดูรายละเอียดรูปแบบ `imugi-addon-v1`, NDJSON progress, สัญญา CLI `build-patch` และกฎตรวจ SHA-256 ได้ที่ [SPEC.md](SPEC.md)
+## สเปกและการแพ็กเกจ
+
+ซอร์สโค้ดของแต่ละ Add-on อยู่ในโฟลเดอร์ `<addon-id>/` ส่วนไฟล์แพ็ก `.imugi-addon.zip` โฮสต์อยู่บน [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases) ดูรายละเอียดรูปแบบ `imugi-addon-v1`, NDJSON progress, สัญญา CLI `build-patch` และกฎตรวจ SHA-256 ได้ที่ [SPEC.md](SPEC.md)
 
 ## การใช้งาน
 
-ตั้งค่าเริ่มต้นไว้ใน [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest) แล้ว สามารถติดตั้ง/อัปเดตได้จาก **ตั้งค่า > ส่วนเสริม (Settings > Add-ons)** หรือเพิ่ม URL เองได้ที่ **ตั้งค่า > แหล่งข้อมูล > ส่วนเสริม**:
+ตั้งค่าเริ่มต้นไว้ใน [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest) แล้ว สามารถติดตั้ง/อัปเดตได้จาก **Add-on Manager** หรือเพิ่ม URL เองได้ที่ **ตั้งค่า > แหล่งข้อมูล > ส่วนเสริม**:
 
 ```text
 https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.json
