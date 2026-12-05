@@ -4,11 +4,13 @@
 
 Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub).
 
+> **Note:** Imugi Toolkit is currently under active testing and development; CLI flags and internal schemas may change prior to `v1.1.0` stable.
+
 ## Included Add-ons
 
 | Add-on | Type | Version | Supported Engines | Source | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.0.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.0.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.0.2) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.0) |
 
 ## Imugi Toolkit Tools
 
@@ -24,27 +26,21 @@ All workbench actions run inside the **Imugi Hub Workbench** UI with live file s
 | **05. Build Override Pack** | Repack translated files for RPG Maker / Godot / JSON games into `.imugi.zip` |
 | **Staged Patch (`build-patch`)** | Invoked by Imugi Hub to stage verified patched files (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) into an isolated staging directory for backup and atomic commit |
 
-## Layout
+## Architecture
 
-Source code for each add-on lives directly under `<addon-id>/`. Packaged `.imugi-addon.zip` bundles are hosted on [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases).
+- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.md#build-time-dual-mode-thai-shaping)** — Pure-Unicode master with offline shaping (`FixedSlot` 1:1 byte-preserving vs. `FlexibleSlot`) replacing runtime DLL hooks.
+- **[Semantic In-Place Manifest Patching](docs/ARCHITECTURE.md#semantic-in-place-manifest-patching)** — Updates only modified bundle records + `.hash` MD5 to unlock 100% `static_ui` coverage cleanly.
+- **[Real-Glyph Pixel-Width Audit](docs/ARCHITECTURE.md#real-glyph-pixel-width-audit)** — Measures rendered `.ttf` glyph advance widths (`audit --ttf`) to catch single-line UI overflow before release.
+- **[Binary Font-Metric Calibration](docs/ARCHITECTURE.md#binary-font-metric-calibration)** — Adjusts `TMP_FontAsset` `m_FaceInfo` directly in font assets without DLLs or Prefab edits.
+- **[Declarative PNG Texture Recipes](docs/ARCHITECTURE.md#declarative-png-texture-recipes)** — Ships artist PNGs + `textures.json` matched locally to live `Texture2D` headers (`BC7`/`DXT5`/`RGBA32`).
 
-```text
-imugi-addons/
-├── README.md
-├── README.th.md
-├── SPEC.md
-├── addons_catalog.json
-└── <addon-id>/
-    ├── Cargo.toml
-    ├── addon.json
-    └── src/
-```
+## Packaging & Spec
 
-See [SPEC.md](SPEC.md) for the `imugi-addon-v1` format, NDJSON progress, `build-patch` CLI contract, and SHA-256 verification rules.
+Source code for each add-on lives under `<addon-id>/`, and packaged `.imugi-addon.zip` bundles are hosted on [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases). See [SPEC.md](SPEC.md) for the `imugi-addon-v1` format, NDJSON progress, `build-patch` CLI contract, and SHA-256 verification rules.
 
 ## Usage
 
-Pre-configured in [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest). Install or update from **Settings > Add-ons**, or add the source URL manually (**Settings > Sources > Add-ons**):
+Pre-configured in [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest). Install or update from **Add-on Manager**, or add the source URL manually (**Settings > Sources > Add-ons**):
 
 ```text
 https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.json

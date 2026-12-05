@@ -4,11 +4,13 @@
 
 คลังแคตตาล็อกและซอร์สโค้ด Add-on สำหรับ [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub)
 
+> **หมายเหตุ:** Imugi Toolkit อยู่ระหว่างการทดสอบและพัฒนา คำสั่ง CLI และโครงสร้างภายในอาจมีการปรับเปลี่ยนก่อนรุ่นเสถียร `v1.1.0`
+
 ## Add-on ที่มีในคลัง
 
 | Add-on | ประเภท | เวอร์ชัน | เอนจินที่รองรับ | ซอร์สโค้ด | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.0.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.0.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.0.2) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.0) |
 
 ## เครื่องมือใน Imugi Toolkit
 
@@ -24,27 +26,21 @@
 | **05. Build Override Pack** | สร้างแพ็ก `.imugi.zip` สำเร็จรูปสำหรับเกม RPG Maker / Godot / JSON |
 | **Staged Patch (`build-patch`)** | ถูกเรียกโดย Imugi Hub เพื่อสร้างไฟล์แพตช์ (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) ลงโฟลเดอร์ staging แยกส่วนก่อนสำรองและบันทึกจริง |
 
-## โครงสร้างไฟล์
+## สถาปัตยกรรม (Architecture)
 
-ซอร์สโค้ดของแต่ละ Add-on อยู่ในโฟลเดอร์ `<addon-id>/` ส่วนไฟล์แพ็ก `.imugi-addon.zip` โฮสต์อยู่บน [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases)
+- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.th.md#build-time-dual-mode-thai-shaping)** — เก็บไฟล์แปล Pure Unicode แล้วเรียงอักษรไทยตอน Build แบบ 2 โหมด (`FixedSlot` 1:1 ไบต์ vs `FlexibleSlot`) แทนการฉีด DLL ตอนรันเกม
+- **[Semantic In-Place Manifest Patching](docs/ARCHITECTURE.th.md#semantic-in-place-manifest-patching)** — แก้เฉพาะ Entry ที่เปลี่ยน + `.hash` MD5 ปลดล็อก `static_ui` ครบ 100% โดยไม่ทับแพ็คอื่น
+- **[Real-Glyph Pixel-Width Audit](docs/ARCHITECTURE.th.md#real-glyph-pixel-width-audit)** — วัดความกว้างพิกเซลจริงจากไฟล์ `.ttf` (`audit --ttf`) เตือนปุ่มบรรทัดเดียวล้นก่อนปล่อยแพ็ค
+- **[Binary Font-Metric Calibration](docs/ARCHITECTURE.th.md#binary-font-metric-calibration)** — ปรับ `TMP_FontAsset` `m_FaceInfo` ในไฟล์ฟอนต์ตอน Build โดยไม่ฉีด DLL และไม่แก้ Prefab
+- **[Declarative PNG Texture Recipes](docs/ARCHITECTURE.th.md#declarative-png-texture-recipes)** — แจกเฉพาะ PNG + `textures.json` แล้ว Encode ตรงตาม Header ของ `Texture2D` จริง (`BC7`/`DXT5`/`RGBA32`)
 
-```text
-imugi-addons/
-├── README.md
-├── README.th.md
-├── SPEC.md
-├── addons_catalog.json
-└── <addon-id>/
-    ├── Cargo.toml
-    ├── addon.json
-    └── src/
-```
+## สเปกและการแพ็กเกจ
 
-ดูรายละเอียดรูปแบบ `imugi-addon-v1`, NDJSON progress, สัญญา CLI `build-patch` และกฎตรวจ SHA-256 ได้ที่ [SPEC.md](SPEC.md)
+ซอร์สโค้ดของแต่ละ Add-on อยู่ในโฟลเดอร์ `<addon-id>/` ส่วนไฟล์แพ็ก `.imugi-addon.zip` โฮสต์อยู่บน [GitHub Releases](https://github.com/NiRUNELEM/imugi-addons/releases) ดูรายละเอียดรูปแบบ `imugi-addon-v1`, NDJSON progress, สัญญา CLI `build-patch` และกฎตรวจ SHA-256 ได้ที่ [SPEC.md](SPEC.md)
 
 ## การใช้งาน
 
-ตั้งค่าเริ่มต้นไว้ใน [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest) แล้ว สามารถติดตั้ง/อัปเดตได้จาก **ตั้งค่า > ส่วนเสริม (Settings > Add-ons)** หรือเพิ่ม URL เองได้ที่ **ตั้งค่า > แหล่งข้อมูล > ส่วนเสริม**:
+ตั้งค่าเริ่มต้นไว้ใน [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub/releases/latest) แล้ว สามารถติดตั้ง/อัปเดตได้จาก **Add-on Manager** หรือเพิ่ม URL เองได้ที่ **ตั้งค่า > แหล่งข้อมูล > ส่วนเสริม**:
 
 ```text
 https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.json

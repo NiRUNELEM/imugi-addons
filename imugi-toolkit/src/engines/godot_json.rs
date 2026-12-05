@@ -1,4 +1,5 @@
 use crate::schema::{MasterDocument, OriginEntry, ProbeResult};
+use crate::yooasset_core::thai_shaper;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -124,12 +125,15 @@ fn looks_like_text_leaf(s: &str) -> bool {
     t.chars().any(|c| c.is_alphabetic())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_json_strings(
     val: &mut Value,
     rel: &str,
     ptr: &str,
     mut out: Option<&mut BTreeMap<String, OriginEntry>>,
     master: Option<&MasterDocument>,
+    is_thai: bool,
+    custom_dictionary: &[String],
     replaced: &mut usize,
 ) {
     match val {
@@ -138,12 +142,16 @@ fn walk_json_strings(
             let key = format!("json:{rel}#{ptr}");
             if let Some(ref mut map) = out {
                 map.insert(key, OriginEntry {
-                    origin: s.clone(), kind: "json_text".into(), category: "01_ui_system".into(), hash: 0, tables: vec![rel.to_string()],
+                    origin: s.clone(), kind: "json_text".into(), category: "01_ui_system".into(), hash: 0, tables: vec![rel.to_string()], max_bytes: None,
                 });
             } else if let Some(m) = master {
                 if let Some(e) = m.entries.get(&key) {
                     if e.source == *s && !e.target.trim().is_empty() && e.target != *s {
-                        *s = e.target.clone();
+                        *s = if is_thai {
+                            thai_shaper::shape_thai_flexible_unicode(&e.target, custom_dictionary)
+                        } else {
+                            e.target.clone()
+                        };
                         *replaced += 1;
                     }
                 }
@@ -152,7 +160,7 @@ fn walk_json_strings(
         Value::Array(arr) => {
             for (i, item) in arr.iter_mut().enumerate() {
                 let next = format!("{ptr}/{i}");
-                walk_json_strings(item, rel, &next, out.as_deref_mut(), master, replaced);
+                walk_json_strings(item, rel, &next, out.as_deref_mut(), master, is_thai, custom_dictionary, replaced);
             }
         }
         Value::Object(map) => {
@@ -160,7 +168,7 @@ fn walk_json_strings(
             for k in keys {
                 if let Some(v) = map.get_mut(&k) {
                     let next = format!("{ptr}/{k}");
-                    walk_json_strings(v, rel, &next, out.as_deref_mut(), master, replaced);
+                    walk_json_strings(v, rel, &next, out.as_deref_mut(), master, is_thai, custom_dictionary, replaced);
                 }
             }
         }
@@ -214,14 +222,14 @@ pub fn extract(
                 let src = r.get(col_idx).map(|s| s.as_str()).unwrap_or("");
                 if row_key.is_empty() || src.trim().is_empty() { continue; }
                 origin.insert(format!("csv:{rel}#{row_key}"), OriginEntry {
-                    origin: src.to_string(), kind: "csv_table".into(), category: "01_ui_system".into(), hash: 0, tables: vec![rel.clone()],
+                    origin: src.to_string(), kind: "csv_table".into(), category: "01_ui_system".into(), hash: 0, tables: vec![rel.clone()], max_bytes: None,
                 });
             }
         } else {
             let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("Invalid JSON in {rel}: {e}"))?;
             let mut dummy = 0usize;
-            walk_json_strings(&mut val, rel, "", Some(&mut origin), None, &mut dummy);
+            walk_json_strings(&mut val, rel, "", Some(&mut origin), None, false, &[], &mut dummy);
         }
     }
     on_prog(1.0, &format!("Extracted {} CSV/JSON string(s)", origin.len()));
@@ -233,6 +241,7 @@ pub fn build_overrides(
     master: &MasterDocument,
     source_lang: &str,
     target_lang: &str,
+    custom_dictionary: &[String],
     override_root: &Path,
     on_prog: &mut dyn FnMut(f32, &str),
 ) -> Result<(usize, usize), String> {
@@ -240,6 +249,7 @@ pub fn build_overrides(
     collect_text_files(game_dir, game_dir, 0, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let total = files.len().max(1);
+    let is_thai = target_lang.eq_ignore_ascii_case("th");
     let (mut files_written, mut strings_replaced) = (0usize, 0usize);
 
     for (idx, (rel, path)) in files.iter().enumerate() {
@@ -262,7 +272,11 @@ pub fn build_overrides(
                 if let Some(e) = master.entries.get(&key) {
                     if e.source == src && !e.target.trim().is_empty() && e.target != src {
                         if r.len() <= dst_col { r.resize(dst_col + 1, String::new()); }
-                        r[dst_col] = e.target.clone();
+                        r[dst_col] = if is_thai {
+                            thai_shaper::shape_thai_flexible_unicode(&e.target, custom_dictionary)
+                        } else {
+                            e.target.clone()
+                        };
                         changed += 1;
                     }
                 }
@@ -277,7 +291,7 @@ pub fn build_overrides(
             let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
                 .map_err(|e| format!("Invalid JSON in {rel}: {e}"))?;
             let mut changed = 0usize;
-            walk_json_strings(&mut val, rel, "", None, Some(master), &mut changed);
+            walk_json_strings(&mut val, rel, "", None, Some(master), is_thai, custom_dictionary, &mut changed);
             if changed > 0 {
                 crate::schema::write_json_atomic(&dst, &val)?;
                 files_written += 1;
@@ -312,13 +326,13 @@ mod tests {
 
         let mut master = MasterDocument::default();
         master.entries.insert("csv:i18n/ui.csv#BTN_PLAY".into(), MasterEntry {
-            kind: "csv_table".into(), category: String::new(), hash: 0, source: "開始, ゲーム".into(), target: "เริ่ม, เกม".into(),
+            kind: "csv_table".into(), category: String::new(), hash: 0, source: "開始, ゲーム".into(), target: "เริ่ม, เกม".into(), ..Default::default()
         });
         master.entries.insert("json:i18n/dialog.json#/intro/line1".into(), MasterEntry {
-            kind: "json_text".into(), category: String::new(), hash: 0, source: "ようこそ".into(), target: "ยินดีต้อนรับ".into(),
+            kind: "json_text".into(), category: String::new(), hash: 0, source: "ようこそ".into(), target: "ยินดีต้อนรับ".into(), ..Default::default()
         });
         let ov = tmp.join("out_override");
-        let (fw, sr) = build_overrides(&tmp, &master, "jp", "th", &ov, &mut |_, _| {}).unwrap();
+        let (fw, sr) = build_overrides(&tmp, &master, "jp", "th", &[], &ov, &mut |_, _| {}).unwrap();
         assert_eq!((fw, sr), (2, 2));
         let csv_out = parse_csv_rfc4180(&fs::read_to_string(ov.join("i18n/ui.csv")).unwrap());
         assert_eq!(csv_out[1][1], "เริ่ม, เกม");

@@ -343,6 +343,75 @@ pub fn clear_tmp_character_table(sdf_obj_data: &[u8]) -> Result<Vec<u8>, String>
     Ok(result)
 }
 
+#[derive(serde::Deserialize, Clone, Debug, Default)]
+pub struct FontMetricsOverride {
+    #[serde(default)]
+    pub scale: Option<f32>,
+    #[serde(default, alias = "ascentLine")]
+    pub ascent_line: Option<f32>,
+    #[serde(default, alias = "descentLine")]
+    pub descent_line: Option<f32>,
+    #[serde(default, alias = "lineHeight")]
+    pub line_height: Option<f32>,
+}
+
+impl FontMetricsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none()
+            && self.ascent_line.is_none()
+            && self.descent_line.is_none()
+            && self.line_height.is_none()
+    }
+}
+
+/// Patches `TMP_FontAsset.m_FaceInfo` (`m_Scale`, `m_LineHeight`, `m_AscentLine`, `m_DescentLine`)
+/// in-place without changing object byte length.
+pub fn patch_tmp_face_info(
+    sdf_obj_data: &[u8],
+    metrics: &FontMetricsOverride,
+) -> Result<Vec<u8>, String> {
+    if metrics.is_empty() {
+        return Ok(sdf_obj_data.to_vec());
+    }
+    let mut p = 28usize; // m_GameObject(12) + m_Enabled(4) + m_Script(12)
+    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Name
+    p += 4 + 12 + 4; // hashCode + material + materialHashCode
+    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Version
+    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_SourceFontFileGUID
+    p += 12 + 4; // m_SourceFontFile + m_AtlasPopulationMode
+
+    // m_FaceInfo: m_FaceIndex(4) + m_FamilyName + m_StyleName + 18 x 4B fields
+    p += 4;
+    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_FamilyName
+    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_StyleName
+    if p + 18 * 4 > sdf_obj_data.len() {
+        return Err("TMP_FontAsset m_FaceInfo truncated".into());
+    }
+
+    // UnityEngine.TextCore.FaceInfo 4B field offsets from `p`:
+    // [0] m_PointSize, [1] m_Scale, [2] m_UnitsPerEM, [3] m_LineHeight,
+    // [4] m_AscentLine, [5] m_CapLine, [6] m_MeanLine, [7] m_Baseline, [8] m_DescentLine
+    let cur_scale = f32::from_le_bytes(sdf_obj_data[p + 4..p + 8].try_into().unwrap());
+    if !cur_scale.is_finite() || cur_scale <= 0.0 || cur_scale > 100.0 {
+        return Err(format!("TMP_FontAsset m_FaceInfo scale sanity check failed: {cur_scale}"));
+    }
+
+    let mut out = sdf_obj_data.to_vec();
+    if let Some(v) = metrics.scale {
+        out[p + 4..p + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = metrics.line_height {
+        out[p + 12..p + 16].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = metrics.ascent_line {
+        out[p + 16..p + 20].copy_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = metrics.descent_line {
+        out[p + 32..p + 36].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
 pub fn read_static_text_pairs(obj_data: &[u8]) -> HashMap<String, String> {
     let mut p = 28usize;
     let _ = read_aligned_string(obj_data, &mut p); // m_Name

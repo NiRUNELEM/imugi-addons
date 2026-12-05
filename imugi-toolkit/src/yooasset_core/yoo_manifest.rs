@@ -57,6 +57,26 @@ pub struct YooManifest {
     pub assets: Vec<YooAssetEntry>,
     pub bundles: Vec<YooBundleEntry>,
     pub packs: Vec<YooPackEntry>,
+    pub bundles_offset: usize,
+    pub packs_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleManifestUpdate {
+    pub bundle_index: usize,
+    pub offset: i64,
+    pub size: i64,
+    pub crc: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackManifestUpdate {
+    pub pack_name: String,
+    pub size: i64,
+    pub crc: u32,
+    pub hash0: Option<u64>,
+    pub hash1: Option<u64>,
+    pub bundles: Vec<BundleManifestUpdate>,
 }
 
 pub fn decode_base38(mut n: u64) -> String {
@@ -174,6 +194,7 @@ impl YooManifest {
         c.skip(dep_count * 4)?;
 
         let bundle_count = c.read_i32()? as usize;
+        let bundles_offset = c.pos;
         let mut bundles = Vec::with_capacity(bundle_count);
         for _ in 0..bundle_count {
             let size = c.read_i64()?;
@@ -215,6 +236,7 @@ impl YooManifest {
         c.skip(hash_count * 16)?;
 
         let pack_count = c.read_i32()? as usize;
+        let packs_offset = c.pos;
         let mut packs = Vec::with_capacity(pack_count);
         for _ in 0..pack_count {
             let n0 = c.read_u64()?;
@@ -254,7 +276,68 @@ impl YooManifest {
             assets,
             bundles,
             packs,
+            bundles_offset,
+            packs_offset,
         })
+    }
+
+    /// Semantically patches ONLY the modified `PackageBundle` and pack entries in-place
+    /// inside a YooAsset 2.3.1 manifest `.bytes` buffer, returning `(patched_bytes, md5_hex)`
+    /// for the companion `.hash` file.
+    pub fn patch_manifest_in_place(
+        raw: &[u8],
+        updates: &[PackManifestUpdate],
+    ) -> Result<(Vec<u8>, String), String> {
+        let mf = Self::parse(raw)?;
+        let mut out = raw.to_vec();
+        const BUNDLE_STRIDE: usize = 56;
+        const PACK_STRIDE: usize = 48;
+
+        for upd in updates {
+            let Some(pack_idx) = mf
+                .packs
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(&upd.pack_name))
+            else {
+                continue;
+            };
+            let p_off = mf.packs_offset + pack_idx * PACK_STRIDE;
+            if p_off + PACK_STRIDE > out.len() {
+                return Err(format!("Pack entry offset out of bounds for {}", upd.pack_name));
+            }
+            if let Some(h0) = upd.hash0 {
+                out[p_off + 16..p_off + 24].copy_from_slice(&h0.to_le_bytes());
+            }
+            if let Some(h1) = upd.hash1 {
+                out[p_off + 24..p_off + 32].copy_from_slice(&h1.to_le_bytes());
+            }
+            out[p_off + 32..p_off + 40].copy_from_slice(&upd.size.to_le_bytes());
+            out[p_off + 44..p_off + 48].copy_from_slice(&upd.crc.to_le_bytes());
+
+            for bu in &upd.bundles {
+                if bu.bundle_index >= mf.bundles.len() {
+                    return Err(format!("Bundle index {} out of bounds", bu.bundle_index));
+                }
+                if mf.bundles[bu.bundle_index].pack_id as usize != pack_idx {
+                    return Err(format!(
+                        "Bundle {} does not belong to pack {} (pack_id={})",
+                        bu.bundle_index, upd.pack_name, mf.bundles[bu.bundle_index].pack_id
+                    ));
+                }
+                let b_off = mf.bundles_offset + bu.bundle_index * BUNDLE_STRIDE;
+                if b_off + BUNDLE_STRIDE > out.len() {
+                    return Err(format!("Bundle entry offset out of bounds for {}", bu.bundle_index));
+                }
+                out[b_off..b_off + 8].copy_from_slice(&bu.size.to_le_bytes());
+                out[b_off + 8..b_off + 12].copy_from_slice(&bu.crc.to_le_bytes());
+                out[b_off + 36..b_off + 44].copy_from_slice(&bu.offset.to_le_bytes());
+            }
+        }
+
+        // Verify structural roundtrip of the patched manifest before returning
+        let _ = Self::parse(&out)?;
+        let md5 = md5_hex(&out);
+        Ok((out, md5))
     }
 
     pub fn find_asset_by_path(
@@ -439,4 +522,160 @@ fn find_highest_version_manifest(dir: &Path, package_name: &str) -> Option<PathB
         }
     }
     best_path
+}
+
+/// Self-contained RFC 1321 MD5 returning lowercase 32-char hex (used for YooAsset `.hash` files).
+pub fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (j, word) in chunk.chunks_exact(4).enumerate() {
+            m[j] = u32::from_le_bytes(word.try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_hex_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+    }
+
+    #[test]
+    fn patch_manifest_in_place_updates_only_target_pack_and_bundles() {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&MAGIC.to_le_bytes());
+        push_str(&mut raw, "2.3.1");
+        raw.extend_from_slice(&[0u8; 11]);
+        push_str(&mut raw, "Builtin");
+        push_str(&mut raw, "default_package");
+        push_str(&mut raw, "3330236");
+        push_str(&mut raw, "");
+        raw.extend_from_slice(&0i32.to_le_bytes()); // assets
+        raw.extend_from_slice(&0i32.to_le_bytes()); // deps
+        raw.extend_from_slice(&2i32.to_le_bytes()); // 2 bundles
+        for i in 0..2i32 {
+            raw.extend_from_slice(&100i64.to_le_bytes()); // size
+            raw.extend_from_slice(&0x1111_1111u32.to_le_bytes()); // crc
+            raw.extend_from_slice(&i.to_le_bytes()); // name_index
+            raw.extend_from_slice(&0i32.to_le_bytes()); // depend_count
+            raw.extend_from_slice(&0i32.to_le_bytes()); // ref_offset
+            raw.extend_from_slice(&0i32.to_le_bytes()); // ref_count
+            raw.extend_from_slice(&1i32.to_le_bytes()); // asset_count
+            raw.extend_from_slice(&0i32.to_le_bytes()); // pack_id
+            raw.extend_from_slice(&((i as i64) * 100).to_le_bytes()); // offset
+            raw.extend_from_slice(&0u32.to_le_bytes()); // tags
+            raw.extend_from_slice(&i.to_le_bytes()); // index
+            raw.extend_from_slice(&[0u8; 4]); // encrypted + pad
+        }
+        raw.extend_from_slice(&0i32.to_le_bytes()); // ref_pool
+        raw.extend_from_slice(&0i32.to_le_bytes()); // hashes
+        raw.extend_from_slice(&1i32.to_le_bytes()); // 1 pack
+        let n0 = 1u64; // base38 -> "0"
+        let n1 = 37u64; // base38 -> "."
+        raw.extend_from_slice(&n0.to_le_bytes());
+        raw.extend_from_slice(&n1.to_le_bytes());
+        raw.extend_from_slice(&0xAAu64.to_le_bytes());
+        raw.extend_from_slice(&0xBBu64.to_le_bytes());
+        raw.extend_from_slice(&200i64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0x2222_2222u32.to_le_bytes());
+
+        let mf_before = YooManifest::parse(&raw).unwrap();
+        let pack_name = mf_before.packs[0].name.clone();
+        let (patched, md5) = YooManifest::patch_manifest_in_place(
+            &raw,
+            &[PackManifestUpdate {
+                pack_name,
+                size: 260,
+                crc: 0xDEAD_BEEF,
+                hash0: None,
+                hash1: None,
+                bundles: vec![
+                    BundleManifestUpdate { bundle_index: 0, offset: 0, size: 160, crc: 0xCAFE_BABE },
+                    BundleManifestUpdate { bundle_index: 1, offset: 160, size: 100, crc: 0x1111_1111 },
+                ],
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(md5, md5_hex(&patched));
+        assert_eq!(patched.len(), raw.len());
+        let mf_after = YooManifest::parse(&patched).unwrap();
+        assert_eq!(mf_after.packs[0].size, 260);
+        assert_eq!(mf_after.packs[0].crc, 0xDEAD_BEEF);
+        assert_eq!(mf_after.packs[0].hash0, 0xAA);
+        assert_eq!(mf_after.bundles[0].size, 160);
+        assert_eq!(mf_after.bundles[0].crc, 0xCAFE_BABE);
+        assert_eq!(mf_after.bundles[1].offset, 160);
+        assert_eq!(mf_after.bundles[1].size, 100);
+    }
 }

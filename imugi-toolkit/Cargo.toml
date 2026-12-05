@@ -1,6 +1,6 @@
 [package]
 name = "imugi-toolkit"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "Imugi Toolkit — Multi-engine localization toolkit and patcher add-on (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON) for Imugi Hub"
 
@@ -11,6 +11,9 @@ codegen-units = 1
 strip = "symbols"
 
 [dependencies]
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
+png = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+ttf-parser = "0.25"

@@ -1,0 +1,21 @@
+{
+  "spec": "imugi-addon-v1",
+  "id": "sample-addon",
+  "name": "Sample Add-on",
+  "addon_type": "toolkit",
+  "version": "0.1.0",
+  "author": "Author",
+  "description": "Minimal imugi-addon-v1 starter template",
+  "engines": ["custom_json"],
+  "exe_rel": "bin/sample-addon.exe",
+  "exe_sha256": "",
+  "actions": [
+    {
+      "id": "probe",
+      "label": "Probe Engine",
+      "description": "Detect game data folder and build tag",
+      "args": ["probe", "--game-dir", "{game_dir}"],
+      "primary": false
+    }
+  ]
+}
