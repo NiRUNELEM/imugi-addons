@@ -10,7 +10,7 @@ Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/
 
 | Add-on | Type | Version | Supported Engines | Source | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.0.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.0.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.0.2) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.0) |
 
 ## Imugi Toolkit Tools
 
@@ -28,9 +28,11 @@ All workbench actions run inside the **Imugi Hub Workbench** UI with live file s
 
 ## Architecture
 
-- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.md#build-time-dual-mode-thai-shaping)** (`v1.1.0-alpha.1`) — Pure-Unicode master with offline shaping (`FixedSlot` 1:1 byte-preserving vs. `FlexibleSlot`) replacing runtime DLL hooks.
-
-Upcoming designs (`Semantic Manifest`, `Pixel-Width Audit`, `Font Metric Calibration`, `PNG Texture Recipes`) are tracked under [Planned Design Notes](docs/ARCHITECTURE.md#planned-design-notes).
+- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.md#build-time-dual-mode-thai-shaping)** — Pure-Unicode master with offline shaping (`FixedSlot` 1:1 byte-preserving vs. `FlexibleSlot`) replacing runtime DLL hooks.
+- **[Semantic In-Place Manifest Patching](docs/ARCHITECTURE.md#semantic-in-place-manifest-patching)** — Updates only modified bundle records + `.hash` MD5 to unlock 100% `static_ui` coverage cleanly.
+- **[Real-Glyph Pixel-Width Audit](docs/ARCHITECTURE.md#real-glyph-pixel-width-audit)** — Measures rendered `.ttf` glyph advance widths (`audit --ttf`) to catch single-line UI overflow before release.
+- **[Binary Font-Metric Calibration](docs/ARCHITECTURE.md#binary-font-metric-calibration)** — Adjusts `TMP_FontAsset` `m_FaceInfo` directly in font assets without DLLs or Prefab edits.
+- **[Declarative PNG Texture Recipes](docs/ARCHITECTURE.md#declarative-png-texture-recipes)** — Ships artist PNGs + `textures.json` matched locally to live `Texture2D` headers (`BC7`/`DXT5`/`RGBA32`).
 
 ## Packaging & Spec
 

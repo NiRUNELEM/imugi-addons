@@ -575,3 +575,120 @@ pub fn repack_fixed_slot_opts(
 
     Ok(result)
 }
+
+/// Repacks a UnityFS bundle to its natural compressed size (no fixed slot limit, no CRC32 balancing).
+/// Used with semantic in-place YooAsset manifest patching to unlock 100% FlexibleSlot `static_ui`.
+pub fn repack_flexible(
+    bundle: &UnityBundleData,
+    block_size: usize,
+    verify_roundtrip: bool,
+) -> Result<Vec<u8>, String> {
+    let total_len: usize = bundle.nodes.iter().map(|n| n.data.len()).sum();
+    let mut node_ranges = Vec::with_capacity(bundle.nodes.len());
+    let plain_all: Cow<'_, [u8]> = if bundle.nodes.len() == 1 {
+        let n = &bundle.nodes[0];
+        node_ranges.push((0i64, n.data.len() as i64, n.flags, n.name.clone()));
+        Cow::Borrowed(n.data.as_slice())
+    } else {
+        let mut buf = vec![0u8; total_len];
+        let mut cursor = 0usize;
+        for n in &bundle.nodes {
+            buf[cursor..cursor + n.data.len()].copy_from_slice(&n.data);
+            node_ranges.push((cursor as i64, n.data.len() as i64, n.flags, n.name.clone()));
+            cursor += n.data.len();
+        }
+        Cow::Owned(buf)
+    };
+
+    let block_count = (total_len + block_size - 1) / block_size;
+    let mut comp_blocks = Vec::with_capacity(block_count);
+    let mut block_entries = Vec::with_capacity(block_count);
+    let use_unitycn = bundle.enc_header.len() == 70;
+
+    for i in 0..block_count {
+        let start = i * block_size;
+        let u_len = block_size.min(total_len - start);
+        let chunk = &plain_all[start..start + u_len];
+
+        if i < bundle.original_blocks.len() {
+            let orig = &bundle.original_blocks[i];
+            if orig.uncompressed_offset == start
+                && orig.uncompressed_size == u_len
+                && crc32::compute(chunk) == orig.uncompressed_crc32
+                && sha256_bytes(chunk) == orig.uncompressed_sha256
+            {
+                comp_blocks.push(orig.compressed_data.clone());
+                block_entries.push((u_len as u32, orig.compressed_data.len() as u32, orig.flags));
+                continue;
+            }
+        }
+
+        let c = lz4_codec::compress_block_hc(chunk);
+        if c.len() >= u_len {
+            comp_blocks.push(chunk.to_vec());
+            block_entries.push((u_len as u32, u_len as u32, 0));
+        } else if use_unitycn {
+            let enc = encrypt_unitycn_lz4_block(&c, i);
+            let enc_len = enc.len() as u32;
+            comp_blocks.push(enc);
+            block_entries.push((u_len as u32, enc_len, 0x0103));
+        } else {
+            let clen = c.len() as u32;
+            comp_blocks.push(c);
+            block_entries.push((u_len as u32, clen, 0x0003));
+        }
+    }
+
+    let mut info_plain = Vec::with_capacity(20 + block_count * 10 + 256);
+    info_plain.extend_from_slice(&bundle.uncompressed_data_hash);
+    info_plain.extend_from_slice(&(block_count as i32).to_be_bytes());
+    for (u, c, f) in &block_entries {
+        info_plain.extend_from_slice(&u.to_be_bytes());
+        info_plain.extend_from_slice(&c.to_be_bytes());
+        info_plain.extend_from_slice(&f.to_be_bytes());
+    }
+    info_plain.extend_from_slice(&(node_ranges.len() as i32).to_be_bytes());
+    for (off, sz, nf, name) in &node_ranges {
+        info_plain.extend_from_slice(&off.to_be_bytes());
+        info_plain.extend_from_slice(&sz.to_be_bytes());
+        info_plain.extend_from_slice(&nf.to_be_bytes());
+        info_plain.extend_from_slice(name.as_bytes());
+        info_plain.push(0);
+    }
+
+    let info_comp = lz4_codec::compress_block_hc(&info_plain);
+    let mut head = bundle.header_prefix.clone();
+    let new_flags: u32 = if use_unitycn { 0x0643 } else { 0x0243 };
+    let after_enc = head.len() + bundle.enc_header.len();
+    let pad1 = (16 - (after_enc & 15)) & 15;
+    let info_start = after_enc + pad1;
+    let after_info = info_start + info_comp.len();
+    let pad2 = (16 - (after_info & 15)) & 15;
+    let data_start = after_info + pad2;
+    let comp_body_len: usize = comp_blocks.iter().map(|b| b.len()).sum();
+    let total_file_size = data_start + comp_body_len;
+
+    let hp = bundle.header_size_field_pos;
+    head[hp..hp + 8].copy_from_slice(&(total_file_size as i64).to_be_bytes());
+    head[hp + 8..hp + 12].copy_from_slice(&(info_comp.len() as u32).to_be_bytes());
+    head[hp + 12..hp + 16].copy_from_slice(&(info_plain.len() as u32).to_be_bytes());
+    head[hp + 16..hp + 20].copy_from_slice(&new_flags.to_be_bytes());
+
+    let mut output = vec![0u8; total_file_size];
+    output[..head.len()].copy_from_slice(&head);
+    if !bundle.enc_header.is_empty() {
+        output[head.len()..head.len() + bundle.enc_header.len()]
+            .copy_from_slice(&bundle.enc_header);
+    }
+    output[info_start..info_start + info_comp.len()].copy_from_slice(&info_comp);
+    let mut wp = data_start;
+    for blk in &comp_blocks {
+        output[wp..wp + blk.len()].copy_from_slice(blk);
+        wp += blk.len();
+    }
+
+    if verify_roundtrip {
+        verify_repacked_roundtrip(&output, &plain_all, &node_ranges)?;
+    }
+    Ok(output)
+}

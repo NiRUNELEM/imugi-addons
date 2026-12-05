@@ -5,6 +5,7 @@ pub mod lz4_codec;
 pub mod lz4_optimal;
 pub mod mmap_codec;
 pub mod serialized_file;
+pub mod texture2d;
 pub mod thai_shaper;
 pub mod unity_bundle;
 pub mod vstring_pool;

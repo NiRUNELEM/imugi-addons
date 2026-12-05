@@ -1,8 +1,8 @@
 use crate::schema::{OriginEntry, ProbeResult};
 use crate::yooasset_core::{
-    csv_lang, language_table, mmap_codec, serialized_file, thai_shaper, unity_bundle,
+    crc32, csv_lang, language_table, mmap_codec, serialized_file, thai_shaper, unity_bundle,
     vstring_pool::{self, VStringPool},
-    yoo_manifest::YooManifest,
+    yoo_manifest::{BundleManifestUpdate, PackManifestUpdate, YooManifest},
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
@@ -72,6 +72,8 @@ pub struct YooAssetConfig {
     pub category_rules: Vec<CategoryRule>,
     #[serde(default)]
     pub custom_dictionary: Vec<String>,
+    #[serde(default)]
+    pub font_metrics: HashMap<String, serialized_file::FontMetricsOverride>,
 }
 
 fn def_vstring_pkg() -> String { "raw_base_package".into() }
@@ -104,6 +106,7 @@ impl Default for YooAssetConfig {
             data_dir_name: None,
             category_rules: Vec::new(),
             custom_dictionary: Vec::new(),
+            font_metrics: HashMap::new(),
         }
     }
 }
@@ -175,6 +178,19 @@ impl YooAssetConfig {
     fn is_static_text_asset(&self, resolved_static_text: &str, asset_path: &str) -> bool {
         !resolved_static_text.is_empty() && resolved_static_text.eq_ignore_ascii_case(asset_path)
     }
+
+    fn font_metrics_for_slot(&self, name_hint: &str) -> Option<&serialized_file::FontMetricsOverride> {
+        let low = name_hint.to_ascii_lowercase();
+        for (k, v) in &self.font_metrics {
+            if !v.is_empty() && (k.eq_ignore_ascii_case(name_hint) || low.contains(&k.to_ascii_lowercase())) {
+                return Some(v);
+            }
+        }
+        self.font_metrics
+            .get("default")
+            .or_else(|| self.font_metrics.get("*"))
+            .filter(|v| !v.is_empty())
+    }
 }
 
 fn is_yoo_data_dir(dir: &Path) -> bool {
@@ -184,7 +200,7 @@ fn is_yoo_data_dir(dir: &Path) -> bool {
             || dir.join("StreamingAssets").join("yoo").is_dir())
 }
 
-fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str>) -> Option<(PathBuf, String, PathBuf)> {
+pub(crate) fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str>) -> Option<(PathBuf, String, PathBuf)> {
     // 1. Check explicit preferred `*_Data` child folder (driver_config or IMUGI_DATA_DIR_NAME) first.
     let env_pref = std::env::var("IMUGI_DATA_DIR_NAME").ok();
     for pref in preferred_name.into_iter().chain(env_pref.as_deref()) {
@@ -231,7 +247,7 @@ fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str>) -> Optio
     None
 }
 
-fn find_manifest(data_dir: &Path, pkg: &str) -> Result<PathBuf, String> {
+pub(crate) fn find_manifest(data_dir: &Path, pkg: &str) -> Result<PathBuf, String> {
     YooManifest::find_latest_update_manifest_path(data_dir, pkg)
         .or_else(|| YooManifest::find_builtin_manifest_path(data_dir, pkg))
         .ok_or_else(|| format!("Manifest not found for YooAsset package '{pkg}'"))
@@ -244,7 +260,7 @@ fn rel_path_slash(base: &Path, full: &Path) -> Result<String, String> {
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
-fn safe_stage_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_stage_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut out = root.to_path_buf();
     for comp in Path::new(&rel.replace('\\', "/")).components() {
         match comp {
@@ -256,7 +272,7 @@ fn safe_stage_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn write_staged_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_staged_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating staged parent {}: {e}", parent.display()))?;
@@ -290,15 +306,16 @@ pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
 }
 
 #[derive(Clone, Debug)]
-struct DefaultAssetSegment {
-    asset_path: String,
-    pack_path: PathBuf,
-    offset: usize,
-    size: usize,
-    is_update: bool,
+pub(crate) struct DefaultAssetSegment {
+    pub asset_path: String,
+    pub pack_path: PathBuf,
+    pub pack_name: String,
+    pub offset: usize,
+    pub size: usize,
+    pub is_update: bool,
 }
 
-fn find_default_package_segments(
+pub(crate) fn find_default_package_segments(
     default_package: &str,
     data_dir: &Path,
     default_upd_mf: &YooManifest,
@@ -316,6 +333,7 @@ fn find_default_package_segments(
                     out.push(DefaultAssetSegment {
                         asset_path: ap,
                         pack_path,
+                        pack_name: p.name.clone(),
                         offset: off,
                         size: sz,
                         is_update,
@@ -477,7 +495,7 @@ fn classify_entry(rules: &[CategoryRule], kind: &str, tables: &[String]) -> Stri
         .unwrap_or(fallback)
 }
 
-fn resolve_explicit_keys_path(cfg: &YooAssetConfig, search_dirs: &[&Path]) -> Option<PathBuf> {
+pub(crate) fn resolve_explicit_keys_path(cfg: &YooAssetConfig, search_dirs: &[&Path]) -> Option<PathBuf> {
     let raw = cfg.mmap_keys_file.as_deref()?.trim();
     if raw.is_empty() {
         return None;
@@ -495,7 +513,7 @@ fn resolve_explicit_keys_path(cfg: &YooAssetConfig, search_dirs: &[&Path]) -> Op
     None
 }
 
-fn load_vstring_pack_path(
+pub(crate) fn load_vstring_pack_path(
     data_dir: &Path,
     mf: &YooManifest,
     vstring_package: &str,
@@ -701,6 +719,7 @@ pub fn extract_native(
 struct PatchPayload {
     gameplay_by_source: HashMap<(u64, String), String>,
     static_ui: Vec<(String, String)>,
+    static_ui_flexible: Vec<(String, String)>,
     static_ui_en: HashMap<String, String>,
     startup: HashMap<String, String>,
 }
@@ -760,6 +779,7 @@ fn load_master_payload(
                 match e.kind.as_str() {
                     "static_ui" => if let Some(sk) = k.strip_prefix("static_ui:") {
                         self.payload.static_ui.push((sk.to_string(), fmt_fixed(&e.target)));
+                        self.payload.static_ui_flexible.push((sk.to_string(), fmt_flexible(&e.target)));
                     },
                     "startup" => if let Some(ck) = k.strip_prefix("startup:") {
                         self.payload.startup.insert(ck.to_string(), fmt_flexible(&e.target));
@@ -824,6 +844,7 @@ fn load_master_payload(
     let mut payload = PatchPayload {
         gameplay_by_source: HashMap::with_capacity(65536),
         static_ui: Vec::new(),
+        static_ui_flexible: Vec::new(),
         static_ui_en,
         startup: HashMap::new(),
     };
@@ -902,6 +923,7 @@ fn load_overlay_payload_and_fonts(
     let mut payload = PatchPayload {
         gameplay_by_source: HashMap::with_capacity(65536),
         static_ui: Vec::new(),
+        static_ui_flexible: Vec::new(),
         static_ui_en: HashMap::new(),
         startup: HashMap::new(),
     };
@@ -970,7 +992,8 @@ fn load_overlay_payload_and_fonts(
                                         for st in doc.objects.iter().filter(|o| o.class_id == 114) {
                                             for (k, v) in serialized_file::read_static_text_pairs(&st.data) {
                                                 if !v.trim().is_empty() && seen_static_keys.insert(k.clone()) {
-                                                    payload.static_ui.push((k, v));
+                                                    payload.static_ui.push((k.clone(), v.clone()));
+                                                    payload.static_ui_flexible.push((k, v));
                                                 }
                                             }
                                         }
@@ -1034,9 +1057,11 @@ fn load_overlay_payload_and_fonts(
     Ok((payload, font_map))
 }
 
-/// Builds CRC32-preserving YooAsset 2.3.1 patched files strictly into `out_dir/<data_dir_name>/...`
-/// without ever writing to `game_dir`. Supports both `translation_master.json` and cross-build
-/// binary overlay conversion when `master_path` is `None`.
+/// Builds YooAsset 2.3.1 patched files strictly into `out_dir/<data_dir_name>/...`
+/// without ever writing to `game_dir`. Supports semantic in-place manifest patching
+/// (unlocking 100% FlexibleSlot `static_ui`), TMP font-metric calibration, PNG texture recipes,
+/// and `--dry-run` pre-flight validation.
+#[allow(dead_code)]
 pub fn build_patch(
     game_dir: &Path,
     pack_dir: &Path,
@@ -1044,6 +1069,20 @@ pub fn build_patch(
     out_dir: &Path,
     lang_code: &str,
     driver_config_path: Option<&Path>,
+    on_prog: &mut dyn FnMut(f32, &str),
+) -> Result<(usize, usize), String> {
+    build_patch_with_opts(game_dir, pack_dir, master_path, out_dir, lang_code, driver_config_path, false, on_prog)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_patch_with_opts(
+    game_dir: &Path,
+    pack_dir: &Path,
+    master_path: Option<&Path>,
+    out_dir: &Path,
+    lang_code: &str,
+    driver_config_path: Option<&Path>,
+    dry_run: bool,
     on_prog: &mut dyn FnMut(f32, &str),
 ) -> Result<(usize, usize), String> {
     let cfg = YooAssetConfig::load_optional(driver_config_path)?;
@@ -1054,8 +1093,10 @@ pub fn build_patch(
     } else {
         out_dir.join(&data_rel_prefix)
     };
-    fs::create_dir_all(&stage_data_root)
-        .map_err(|e| format!("Failed creating staged data dir {}: {e}", stage_data_root.display()))?;
+    if !dry_run {
+        fs::create_dir_all(&stage_data_root)
+            .map_err(|e| format!("Failed creating staged data dir {}: {e}", stage_data_root.display()))?;
+    }
 
     let use_thai_shaper = cfg
         .use_thai_shaper
@@ -1073,11 +1114,17 @@ pub fn build_patch(
 
     let raw_base_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.vstring_package)?)?;
     let raw_stream_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.table_package)?)?;
-    let default_upd_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.default_package)?)?;
-    let default_builtin_mf = YooManifest::find_builtin_manifest_path(&data_dir, &cfg.default_package)
-        .map(|p| YooManifest::parse_file(&p))
+    let default_upd_mf_path = find_manifest(&data_dir, &cfg.default_package)?;
+    let default_upd_mf = YooManifest::parse_file(&default_upd_mf_path)?;
+    let default_builtin_mf_path = YooManifest::find_builtin_manifest_path(&data_dir, &cfg.default_package);
+    let default_builtin_mf = default_builtin_mf_path
+        .as_deref()
+        .map(YooManifest::parse_file)
         .transpose()?;
-    let static_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.static_package)?)?;
+    let static_mf_path = find_manifest(&data_dir, &cfg.static_package)?;
+    let static_mf = YooManifest::parse_file(&static_mf_path)?;
+
+    let texture_recipes = crate::engines::yoo_textures::load_recipes(pack_dir)?;
 
     let jp_vstring_path = load_vstring_pack_path(&data_dir, &raw_base_mf, &cfg.vstring_package, cfg.vstring_path_key)?;
     let errs = raw_base_mf.verify_pack_file(&jp_vstring_path)?;
@@ -1136,12 +1183,18 @@ pub fn build_patch(
 
     struct SegTask {
         asset_path: String,
+        pack_name: String,
         offset: usize,
         size: usize,
         is_update: bool,
     }
     let mut pack_plans: BTreeMap<String, Vec<SegTask>> = BTreeMap::new();
-    let targets = cfg.target_default_paths(&resolved_static_text);
+    let mut targets = cfg.target_default_paths(&resolved_static_text);
+    for rec in &texture_recipes {
+        if !targets.iter().any(|t| t.eq_ignore_ascii_case(&rec.asset_path)) {
+            targets.push(rec.asset_path.clone());
+        }
+    }
     let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
     for seg in find_default_package_segments(
         &cfg.default_package,
@@ -1154,10 +1207,46 @@ pub fn build_patch(
         let rel = rel_path_slash(&data_dir, &seg.pack_path)?;
         pack_plans.entry(rel).or_default().push(SegTask {
             asset_path: seg.asset_path,
+            pack_name: seg.pack_name,
             offset: seg.offset,
             size: seg.size,
             is_update: seg.is_update,
         });
+    }
+
+    if dry_run {
+        on_prog(0.55, "Dry-run: validating texture recipes & patch plan (zero writes)...");
+        for rec in &texture_recipes {
+            let mut found_tex = false;
+            for (rel_pack, segs) in &pack_plans {
+                for seg in segs {
+                    if !seg.asset_path.eq_ignore_ascii_case(&rec.asset_path) {
+                        continue;
+                    }
+                    let orig_pack_path = safe_stage_path(&data_dir, rel_pack)?;
+                    let raw = fs::read(&orig_pack_path).map_err(|e| e.to_string())?;
+                    let mut ub = unity_bundle::unpack_readonly(&raw[seg.offset..seg.offset + seg.size])?;
+                    let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                    for obj in doc.objects.iter().filter(|o| o.class_id == 28) {
+                        if let Some(ref want_name) = rec.object_name {
+                            if !obj.name.is_empty() && !obj.name.eq_ignore_ascii_case(want_name) {
+                                continue;
+                            }
+                        }
+                        let ress = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
+                        let _ = crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress)?;
+                        found_tex = true;
+                    }
+                }
+            }
+            if !found_tex {
+                return Err(format!("Dry-run failed: Texture2D asset '{}' not found in default_package", rec.asset_path));
+            }
+        }
+        let planned_files = 1 + pack_plans.len() + usize::from(!payload.startup.is_empty()) + usize::from(!payload.static_ui_flexible.is_empty()) * 2;
+        let planned_strings = payload.gameplay_by_source.len() + payload.static_ui_flexible.len() + payload.startup.len();
+        on_prog(1.0, &format!("Dry-run OK: {planned_files} file(s), {planned_strings} strings, {} texture recipe(s) validated.", texture_recipes.len()));
+        return Ok((planned_files, planned_strings));
     }
 
     let rel_vstring = rel_path_slash(&data_dir, &jp_vstring_path)?;
@@ -1355,6 +1444,10 @@ pub fn build_patch(
                     sdf_obj.data = cleared;
                     static_dirty = true;
                 }
+                if let Some(metrics) = cfg.font_metrics_for_slot(&sdf_obj.name) {
+                    sdf_obj.data = serialized_file::patch_tmp_face_info(&sdf_obj.data, metrics)?;
+                    static_dirty = true;
+                }
             }
         }
         if static_dirty {
@@ -1369,15 +1462,59 @@ pub fn build_patch(
                 if !errs.is_empty() {
                     return Err(format!("Staged static_package failed verification: {}", errs.join("; ")));
                 }
+            } else {
+                let new_static = unity_bundle::repack_flexible(&static_bundle, 131072, true)?;
+                drop(static_bundle);
+                drop(jp_static_orig);
+                let new_crc = crc32::compute(&new_static);
+                let new_len = new_static.len() as i64;
+                let sp_s = save_staged(&rel_static, &new_static)?;
+                drop(new_static);
+                if let Some(p_idx) = static_mf.packs.iter().position(|p| p.name.eq_ignore_ascii_case(&static_pack.name)) {
+                    let bundles: Vec<BundleManifestUpdate> = static_mf
+                        .bundles
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.pack_id as usize == p_idx)
+                        .map(|(idx, _)| BundleManifestUpdate { bundle_index: idx, offset: 0, size: new_len, crc: new_crc })
+                        .collect();
+                    let upd = PackManifestUpdate {
+                        pack_name: static_pack.name.clone(),
+                        size: new_len,
+                        crc: new_crc,
+                        hash0: None,
+                        hash1: None,
+                        bundles,
+                    };
+                    let raw_smf = fs::read(&static_mf_path).map_err(|e| e.to_string())?;
+                    let (patched_smf, md5_hex) = YooManifest::patch_manifest_in_place(&raw_smf, &[upd])?;
+                    let rel_smf = rel_path_slash(&data_dir, &static_mf_path)?;
+                    let rel_shash = rel_smf.trim_end_matches(".bytes").to_string() + ".hash";
+                    save_staged(&rel_smf, &patched_smf)?;
+                    save_staged(&rel_shash, md5_hex.as_bytes())?;
+                    let parsed_smf = YooManifest::parse(&patched_smf)?;
+                    let errs = parsed_smf.verify_pack_file(&sp_s)?;
+                    if !errs.is_empty() {
+                        return Err(format!("Staged static_package (manifest-patched) failed verification: {}", errs.join("; ")));
+                    }
+                }
             }
         }
     }
     drop(static_mf);
 
-    // 3. default_package fonts, TMP SDFs, and StaticText (2-worker bounded scope)
-    on_prog(0.72, "[3/4] Patching default_package fonts, TMP SDFs, and StaticText...");
+    // 3. default_package fonts, TMP SDFs, textures, and StaticText (2-worker bounded scope)
+    on_prog(0.72, "[3/4] Patching default_package fonts, TMP SDFs, textures, and StaticText...");
+    struct WorkerPackResult {
+        did_stage: bool,
+        rep_cnt: usize,
+        logs: Vec<String>,
+        staged_path: Option<PathBuf>,
+        upd_manifest_update: Option<PackManifestUpdate>,
+        builtin_manifest_update: Option<PackManifestUpdate>,
+    }
     let plan_items: Vec<(&String, &Vec<SegTask>)> = pack_plans.iter().collect();
-    let worker_results: Result<Vec<(bool, usize, Vec<String>)>, String> = std::thread::scope(|scope| {
+    let worker_results: Result<Vec<WorkerPackResult>, String> = std::thread::scope(|scope| {
         let mut all_out = Vec::with_capacity(plan_items.len());
         for chunk in plan_items.chunks(2) {
             let mut handles = Vec::with_capacity(chunk.len());
@@ -1388,24 +1525,29 @@ pub fn build_patch(
                 let st_path_r = resolved_static_text.as_str();
                 let font_map_r = &font_map;
                 let payload_r = &payload;
+                let tex_recipes_r = &texture_recipes;
                 let upd_mf_r = &default_upd_mf;
                 let bi_mf_r = default_builtin_mf.as_ref();
-                handles.push(scope.spawn(move || -> Result<(bool, usize, Vec<String>), String> {
+                handles.push(scope.spawn(move || -> Result<WorkerPackResult, String> {
                     let mut logs = Vec::new();
                     let mut st_replaced_here = 0usize;
                     let orig_pack_path = safe_stage_path(data_dir_r, rel_pack)?;
-                    let mut out_pack = fs::read(&orig_pack_path).map_err(|e| e.to_string())?;
+                    let orig_pack = fs::read(&orig_pack_path).map_err(|e| e.to_string())?;
+                    let mut out_pack = orig_pack.clone();
                     let mut has_upd = false;
                     let mut has_builtin = false;
                     let mut pack_dirty = false;
+                    let mut needs_manifest_patch = false;
+                    let pack_name = segs.first().map(|s| s.pack_name.clone()).unwrap_or_default();
+                    let mut flex_replacements: HashMap<usize, Vec<u8>> = HashMap::new();
 
                     for seg in segs {
                         if seg.is_update { has_upd = true; } else { has_builtin = true; }
-                        let orig_seg = out_pack[seg.offset..seg.offset + seg.size].to_vec();
+                        let orig_seg = orig_pack[seg.offset..seg.offset + seg.size].to_vec();
                         let mut ub = unity_bundle::unpack(&orig_seg)?;
                         let mut cab_doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
                         let ap = seg.asset_path.as_str();
-                        let mut already_packed: Option<Vec<u8>> = None;
+                        let mut already_packed: Option<(Vec<u8>, bool)> = None;
                         let mut seg_dirty = false;
 
                         if let Some(font_file) = cfg_r.font_file_for_asset_path(ap) {
@@ -1418,98 +1560,163 @@ pub fn build_patch(
                         } else if cfg_r.is_sdf_asset(ap) && !font_map_r.is_empty() {
                             if let Some(sdf) = cab_doc.objects.iter_mut().find(|o| o.class_id == 114) {
                                 sdf.data = serialized_file::clear_tmp_character_table(&sdf.data)?;
+                                if let Some(metrics) = cfg_r.font_metrics_for_slot(ap).or_else(|| cfg_r.font_metrics_for_slot(&sdf.name)) {
+                                    sdf.data = serialized_file::patch_tmp_face_info(&sdf.data, metrics)?;
+                                }
                                 seg_dirty = true;
                             }
                         } else if cfg_r.is_static_text_asset(st_path_r, ap) && !payload_r.static_ui.is_empty() {
                             if let Some(st_idx) = cab_doc.objects.iter().position(|o| o.class_id == 114) {
                                 let orig_st_data = cab_doc.objects[st_idx].data.clone();
                                 let orig_pairs = serialized_file::read_static_text_pairs(&orig_st_data);
-                                let mut ranked: Vec<(u8, isize, String, String)> = payload_r
-                                    .static_ui
-                                    .iter()
-                                    .filter_map(|(k, v)| {
-                                        let ov = orig_pairs.get(k)?;
-                                        let compact = v.replace('\u{200b}', "");
-                                        if compact == *ov { return None; }
-                                        let base = payload_r.static_ui_en.get(k).unwrap_or(ov);
-                                        let tier: u8 = if ov.starts_with("jp") || ov.len() > 120 { 1 } else { 0 };
-                                        Some((tier, compact.len() as isize - base.len() as isize, k.clone(), compact))
-                                    })
-                                    .collect();
-                                ranked.sort_by_key(|(tier, delta, _, _)| (*tier, *delta));
 
-                                let mut try_pack = |count: usize, optimal: bool| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
-                                    let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
-                                    for (_, _, k, v) in ranked.iter().take(count) {
-                                        sub_map.insert(k.clone(), v.clone());
+                                // CP-6A Primary Path: 100% FlexibleSlot Thai rendering + semantic in-place manifest patching
+                                let mut full_map: HashMap<String, String> = payload_r.static_ui_en.clone();
+                                let mut target_applied = 0usize;
+                                for (k, v) in &payload_r.static_ui_flexible {
+                                    if orig_pairs.contains_key(k) {
+                                        full_map.insert(k.clone(), v.clone());
+                                        target_applied += 1;
                                     }
-                                    let (patched_st, _, rep) =
-                                        serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
-                                    cab_doc.objects[st_idx].data = patched_st;
-                                    ub.nodes[0].data = cab_doc.save(None)?;
-                                    let single_blk = ub.nodes[0].data.len().max(131072);
-                                    Ok(unity_bundle::repack_fixed_slot_opts(&ub, &orig_seg, single_blk, optimal, false, false)
-                                        .ok()
-                                        .map(|packed| (count, rep, packed)))
-                                };
+                                }
+                                let (patched_st, total_keys, rep) =
+                                    serialized_file::patch_static_text_pairs(&orig_st_data, &full_map);
+                                cab_doc.objects[st_idx].data = patched_st;
+                                ub.nodes[0].data = cab_doc.save(None)?;
+                                let single_blk = ub.nodes[0].data.len().max(131072);
 
-                                let mut best_packed: Option<(usize, usize, Vec<u8>)> = None;
-                                let mut lo = 0usize;
-                                let mut hi = ranked.len();
-                                if let Some(all_fast) = try_pack(ranked.len(), false)? {
-                                    best_packed = Some(all_fast);
-                                    lo = ranked.len() + 1;
+                                if let Ok(flex_packed) = unity_bundle::repack_flexible(&ub, single_blk, true) {
+                                    st_replaced_here += target_applied.max(rep);
+                                    logs.push(format!(
+                                        "StaticText (FlexibleSlot + Manifest Patch): {target_applied}/{total_keys} ({rep} modified, {} -> {} bytes)",
+                                        orig_seg.len(),
+                                        flex_packed.len()
+                                    ));
+                                    already_packed = Some((flex_packed, true));
+                                    seg_dirty = true;
                                 } else {
-                                    let (mut flo, mut fhi) = (0usize, ranked.len());
-                                    while flo <= fhi {
-                                        let mid = (flo + fhi) / 2;
-                                        if let Some(hit) = try_pack(mid, false)? {
+                                    // FixedSlot fallback when flexible repack is unavailable
+                                    let mut ranked: Vec<(u8, isize, String, String)> = payload_r
+                                        .static_ui
+                                        .iter()
+                                        .filter_map(|(k, v)| {
+                                            let ov = orig_pairs.get(k)?;
+                                            let compact = v.replace('\u{200b}', "");
+                                            if compact == *ov { return None; }
+                                            let base = payload_r.static_ui_en.get(k).unwrap_or(ov);
+                                            let tier: u8 = if ov.starts_with("jp") || ov.len() > 120 { 1 } else { 0 };
+                                            Some((tier, compact.len() as isize - base.len() as isize, k.clone(), compact))
+                                        })
+                                        .collect();
+                                    ranked.sort_by_key(|(tier, delta, _, _)| (*tier, *delta));
+
+                                    let mut try_pack = |count: usize, optimal: bool| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
+                                        let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
+                                        for (_, _, k, v) in ranked.iter().take(count) {
+                                            sub_map.insert(k.clone(), v.clone());
+                                        }
+                                        let (patched_st, _, rep) =
+                                            serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                        cab_doc.objects[st_idx].data = patched_st;
+                                        ub.nodes[0].data = cab_doc.save(None)?;
+                                        let single_blk = ub.nodes[0].data.len().max(131072);
+                                        Ok(unity_bundle::repack_fixed_slot_opts(&ub, &orig_seg, single_blk, optimal, false, false)
+                                            .ok()
+                                            .map(|packed| (count, rep, packed)))
+                                    };
+
+                                    let mut best_packed: Option<(usize, usize, Vec<u8>)> = None;
+                                    let (mut lo, mut hi) = (0usize, ranked.len());
+                                    if let Some(all_fast) = try_pack(ranked.len(), false)? {
+                                        best_packed = Some(all_fast);
+                                        lo = ranked.len() + 1;
+                                    } else {
+                                        let (mut flo, mut fhi) = (0usize, ranked.len());
+                                        while flo <= fhi {
+                                            let mid = (flo + fhi) / 2;
+                                            if let Some(hit) = try_pack(mid, false)? {
+                                                best_packed = Some(hit);
+                                                lo = mid + 1;
+                                                flo = mid + 1;
+                                            } else if mid == 0 {
+                                                break;
+                                            } else {
+                                                fhi = mid - 1;
+                                            }
+                                        }
+                                    }
+                                    while lo <= hi {
+                                        let mid = (lo + hi) / 2;
+                                        if let Some(hit) = try_pack(mid, true)? {
                                             best_packed = Some(hit);
                                             lo = mid + 1;
-                                            flo = mid + 1;
                                         } else if mid == 0 {
                                             break;
                                         } else {
-                                            fhi = mid - 1;
+                                            hi = mid - 1;
                                         }
                                     }
-                                }
-                                while lo <= hi {
-                                    let mid = (lo + hi) / 2;
-                                    if let Some(hit) = try_pack(mid, true)? {
-                                        best_packed = Some(hit);
-                                        lo = mid + 1;
-                                    } else if mid == 0 {
-                                        break;
-                                    } else {
-                                        hi = mid - 1;
+                                    if let Some((th_cnt, rep, packed)) = best_packed {
+                                        let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
+                                        for (_, _, k, v) in ranked.iter().take(th_cnt) { sub_map.insert(k.clone(), v.clone()); }
+                                        let (patched_st, _, _) = serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                        cab_doc.objects[st_idx].data = patched_st;
+                                        ub.nodes[0].data = cab_doc.save(None)?;
+                                        let nr = vec![(0i64, ub.nodes[0].data.len() as i64, ub.nodes[0].flags, ub.nodes[0].name.clone())];
+                                        unity_bundle::verify_repacked_roundtrip(&packed, &ub.nodes[0].data, &nr)?;
+                                        st_replaced_here += rep;
+                                        logs.push(format!("StaticText (FixedSlot fallback): {th_cnt} target + {} fallback ({rep}/{})", rep.saturating_sub(th_cnt), orig_pairs.len()));
+                                        already_packed = Some((packed, false));
+                                        seg_dirty = true;
                                     }
                                 }
-                                if let Some((th_cnt, rep, packed)) = best_packed {
-                                    let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
-                                    for (_, _, k, v) in ranked.iter().take(th_cnt) { sub_map.insert(k.clone(), v.clone()); }
-                                    let (patched_st, _, _) = serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
-                                    cab_doc.objects[st_idx].data = patched_st;
-                                    ub.nodes[0].data = cab_doc.save(None)?;
-                                    let nr = vec![(0i64, ub.nodes[0].data.len() as i64, ub.nodes[0].flags, ub.nodes[0].name.clone())];
-                                    unity_bundle::verify_repacked_roundtrip(&packed, &ub.nodes[0].data, &nr)?;
-                                    st_replaced_here += rep;
-                                    logs.push(format!("StaticText: {th_cnt} target + {} fallback ({rep}/{})", rep.saturating_sub(th_cnt), orig_pairs.len()));
-                                    already_packed = Some(packed);
-                                    seg_dirty = true;
+                            }
+                        }
+
+                        // Declarative PNG Texture Recipes (CP-7)
+                        for rec in tex_recipes_r.iter().filter(|r| r.asset_path.eq_ignore_ascii_case(ap)) {
+                            for obj in cab_doc.objects.iter_mut().filter(|o| o.class_id == 28) {
+                                if let Some(ref want_name) = rec.object_name {
+                                    if !obj.name.is_empty() && !obj.name.eq_ignore_ascii_case(want_name) {
+                                        continue;
+                                    }
+                                }
+                                let ress_slice = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
+                                match crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress_slice)? {
+                                    crate::engines::yoo_textures::TexturePatchTarget::Inline { start, end, bytes } => {
+                                        obj.data[start..end].copy_from_slice(&bytes);
+                                        seg_dirty = true;
+                                    }
+                                    crate::engines::yoo_textures::TexturePatchTarget::Stream { stream_path, offset, bytes } => {
+                                        let want = stream_path.rsplit('/').next().unwrap_or(&stream_path);
+                                        let Some(node) = ub.nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(want)) else {
+                                            return Err(format!("Missing resS node '{want}' for texture {}", rec.asset_path));
+                                        };
+                                        node.data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                                        seg_dirty = true;
+                                    }
                                 }
                             }
                         }
 
                         if seg_dirty {
-                            let new_seg = match already_packed {
-                                Some(seg_bytes) => Some(seg_bytes),
+                            let (new_seg, is_flex) = match already_packed {
+                                Some(pair) => pair,
                                 None => {
                                     ub.nodes[0].data = cab_doc.save(None)?;
-                                    unity_bundle::repack_fixed_slot_opts(&ub, &orig_seg, 131072, false, false, true).ok()
+                                    if let Ok(fixed) = unity_bundle::repack_fixed_slot_opts(&ub, &orig_seg, 131072, false, false, true) {
+                                        (fixed, false)
+                                    } else {
+                                        let flex = unity_bundle::repack_flexible(&ub, 131072, true)?;
+                                        (flex, true)
+                                    }
                                 }
                             };
-                            if let Some(new_seg) = new_seg {
+                            if is_flex {
+                                needs_manifest_patch = true;
+                                flex_replacements.insert(seg.offset, new_seg);
+                                pack_dirty = true;
+                            } else {
                                 out_pack[seg.offset..seg.offset + new_seg.len()].copy_from_slice(&new_seg);
                                 pack_dirty = true;
                             }
@@ -1517,27 +1724,114 @@ pub fn build_patch(
                     }
 
                     if !pack_dirty {
-                        return Ok((false, 0, logs));
+                        return Ok(WorkerPackResult {
+                            did_stage: false,
+                            rep_cnt: 0,
+                            logs,
+                            staged_path: None,
+                            upd_manifest_update: None,
+                            builtin_manifest_update: None,
+                        });
                     }
-                    let sp = safe_stage_path(stage_dir_r, rel_pack)?;
-                    write_staged_atomic(&sp, &out_pack)?;
-                    drop(out_pack);
-                    if has_upd {
-                        let errs = upd_mf_r.verify_pack_file(&sp)?;
-                        if !errs.is_empty() {
-                            return Err(format!("Staged {rel_pack} (update) failed verification: {}", errs.join("; ")));
+
+                    let build_manifest_update = |mf: &YooManifest, final_pack: &mut Vec<u8>, rebuild_bytes: bool| -> Option<PackManifestUpdate> {
+                        let pack_idx = mf.packs.iter().position(|p| p.name.eq_ignore_ascii_case(&pack_name))? as i32;
+                        let mut pack_bundles: Vec<(usize, i64, i64)> = mf
+                            .bundles
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| b.pack_id == pack_idx)
+                            .map(|(idx, b)| (idx, b.offset, b.size))
+                            .collect();
+                        pack_bundles.sort_by_key(|&(_, off, _)| off);
+
+                        let mut rebuilt = if rebuild_bytes { Vec::with_capacity(orig_pack.len() + 65536) } else { Vec::new() };
+                        let mut bundle_updates = Vec::with_capacity(pack_bundles.len());
+                        let mut cur_off = 0i64;
+                        for (b_idx, old_off, old_sz) in pack_bundles {
+                            let off_u = old_off as usize;
+                            let sz_u = old_sz as usize;
+                            let seg_bytes: &[u8] = if let Some(rep) = flex_replacements.get(&off_u) {
+                                rep.as_slice()
+                            } else {
+                                &out_pack[off_u..off_u + sz_u]
+                            };
+                            let seg_crc = crc32::compute(seg_bytes);
+                            let seg_len = seg_bytes.len() as i64;
+                            if rebuild_bytes {
+                                rebuilt.extend_from_slice(seg_bytes);
+                            }
+                            bundle_updates.push(BundleManifestUpdate {
+                                bundle_index: b_idx,
+                                offset: cur_off,
+                                size: seg_len,
+                                crc: seg_crc,
+                            });
+                            cur_off += seg_len;
                         }
-                    }
-                    if has_builtin {
-                        if let Some(b_mf) = bi_mf_r {
-                            let errs = b_mf.verify_pack_file(&sp)?;
-                            if !errs.is_empty() {
-                                return Err(format!("Staged {rel_pack} (builtin) failed verification: {}", errs.join("; ")));
+                        if rebuild_bytes {
+                            *final_pack = rebuilt;
+                        }
+                        let pack_crc = crc32::compute(final_pack);
+                        Some(PackManifestUpdate {
+                            pack_name: pack_name.clone(),
+                            size: final_pack.len() as i64,
+                            crc: pack_crc,
+                            hash0: None,
+                            hash1: None,
+                            bundles: bundle_updates,
+                        })
+                    };
+
+                    let mut upd_manifest_update = None;
+                    let mut builtin_manifest_update = None;
+                    let mut final_pack = out_pack.clone();
+
+                    if needs_manifest_patch {
+                        let mut built_bytes = false;
+                        if has_upd {
+                            upd_manifest_update = build_manifest_update(upd_mf_r, &mut final_pack, true);
+                            built_bytes = upd_manifest_update.is_some();
+                        }
+                        if has_builtin {
+                            if let Some(b_mf) = bi_mf_r {
+                                builtin_manifest_update = build_manifest_update(b_mf, &mut final_pack, !built_bytes);
                             }
                         }
                     }
-                    logs.push(format!("{rel_pack} ({} segs) -> CRC32 & size OK", segs.len()));
-                    Ok((true, st_replaced_here, logs))
+
+                    let sp = safe_stage_path(stage_dir_r, rel_pack)?;
+                    write_staged_atomic(&sp, &final_pack)?;
+                    drop(final_pack);
+
+                    if !needs_manifest_patch {
+                        if has_upd {
+                            let errs = upd_mf_r.verify_pack_file(&sp)?;
+                            if !errs.is_empty() {
+                                return Err(format!("Staged {rel_pack} (update) failed verification: {}", errs.join("; ")));
+                            }
+                        }
+                        if has_builtin {
+                            if let Some(b_mf) = bi_mf_r {
+                                let errs = b_mf.verify_pack_file(&sp)?;
+                                if !errs.is_empty() {
+                                    return Err(format!("Staged {rel_pack} (builtin) failed verification: {}", errs.join("; ")));
+                                }
+                            }
+                        }
+                        logs.push(format!("{rel_pack} ({} segs) -> CRC32 & size OK", segs.len()));
+                    } else {
+                        logs.push(format!("{rel_pack} ({} segs) -> staged for semantic manifest patch", segs.len()));
+                    }
+
+                    Ok(WorkerPackResult {
+                        did_stage: true,
+                        rep_cnt: st_replaced_here,
+                        logs,
+                        staged_path: Some(sp),
+                        upd_manifest_update,
+                        builtin_manifest_update,
+                    })
                 }));
             }
             for h in handles {
@@ -1548,16 +1842,69 @@ pub fn build_patch(
         Ok(all_out)
     });
 
-    for (did_stage, rep_cnt, logs) in worker_results? {
-        if did_stage {
-            staged_count += 1;
-            total_strings += rep_cnt;
+    let mut upd_updates: Vec<PackManifestUpdate> = Vec::new();
+    let mut upd_verify_paths: Vec<PathBuf> = Vec::new();
+    let mut bi_updates: Vec<PackManifestUpdate> = Vec::new();
+    let mut bi_verify_paths: Vec<PathBuf> = Vec::new();
+    let mut worker_staged = 0usize;
+
+    for res in worker_results? {
+        if res.did_stage {
+            worker_staged += 1;
+            total_strings += res.rep_cnt;
         }
-        for ln in logs {
+        if let Some(u) = res.upd_manifest_update {
+            upd_updates.push(u);
+            if let Some(ref p) = res.staged_path { upd_verify_paths.push(p.clone()); }
+        }
+        if let Some(u) = res.builtin_manifest_update {
+            bi_updates.push(u);
+            if let Some(ref p) = res.staged_path { bi_verify_paths.push(p.clone()); }
+        }
+        for ln in res.logs {
             on_prog(0.90, &ln);
         }
     }
 
+    // CP-6A: Apply semantic in-place manifest patches & companion .hash MD5 files, then verify
+    if !upd_updates.is_empty() {
+        let raw_mf = fs::read(&default_upd_mf_path).map_err(|e| e.to_string())?;
+        let (patched_mf_bytes, md5_hex) = YooManifest::patch_manifest_in_place(&raw_mf, &upd_updates)?;
+        let rel_mf = rel_path_slash(&data_dir, &default_upd_mf_path)?;
+        let rel_hash = rel_mf.trim_end_matches(".bytes").to_string() + ".hash";
+        save_staged(&rel_mf, &patched_mf_bytes)?;
+        save_staged(&rel_hash, md5_hex.as_bytes())?;
+        let patched_mf = YooManifest::parse(&patched_mf_bytes)?;
+        for sp in &upd_verify_paths {
+            let errs = patched_mf.verify_pack_file(sp)?;
+            if !errs.is_empty() {
+                return Err(format!("Manifest-patched pack verification failed for {}: {}", sp.display(), errs.join("; ")));
+            }
+        }
+        on_prog(0.96, &format!("Patched {rel_mf} + .hash (MD5={md5_hex}) for {} modified pack(s) -> CRC32 & size OK", upd_updates.len()));
+    }
+
+    if !bi_updates.is_empty() {
+        if let Some(ref bi_mf_path) = default_builtin_mf_path {
+            let raw_mf = fs::read(bi_mf_path).map_err(|e| e.to_string())?;
+            let (patched_mf_bytes, md5_hex) = YooManifest::patch_manifest_in_place(&raw_mf, &bi_updates)?;
+            let rel_mf = rel_path_slash(&data_dir, bi_mf_path)?;
+            let rel_hash = rel_mf.trim_end_matches(".bytes").to_string() + ".hash";
+            save_staged(&rel_mf, &patched_mf_bytes)?;
+            save_staged(&rel_hash, md5_hex.as_bytes())?;
+            let patched_mf = YooManifest::parse(&patched_mf_bytes)?;
+            for sp in &bi_verify_paths {
+                let errs = patched_mf.verify_pack_file(sp)?;
+                if !errs.is_empty() {
+                    return Err(format!("Builtin manifest-patched pack verification failed for {}: {}", sp.display(), errs.join("; ")));
+                }
+            }
+            on_prog(0.98, &format!("Patched {rel_mf} + .hash (MD5={md5_hex}) for {} builtin pack(s) -> CRC32 & size OK", bi_updates.len()));
+        }
+    }
+
+    drop(save_staged);
+    staged_count += worker_staged;
     on_prog(1.0, &format!("[4/4] Staged {staged_count} verified YooAsset 2.3.1 file(s) ({total_strings} strings)."));
     Ok((staged_count, total_strings))
 }

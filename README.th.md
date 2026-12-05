@@ -10,7 +10,7 @@
 
 | Add-on | ประเภท | เวอร์ชัน | เอนจินที่รองรับ | ซอร์สโค้ด | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.0.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.0.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.0.2) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.0) |
 
 ## เครื่องมือใน Imugi Toolkit
 
@@ -28,9 +28,11 @@
 
 ## สถาปัตยกรรม (Architecture)
 
-- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.th.md#build-time-dual-mode-thai-shaping)** (`v1.1.0-alpha.1`) — เก็บไฟล์แปล Pure Unicode แล้วเรียงอักษรไทยตอน Build แบบ 2 โหมด (`FixedSlot` 1:1 ไบต์ vs `FlexibleSlot`) แทนการฉีด DLL ตอนรันเกม
-
-แนวทางรอบถัดไป (`Semantic Manifest`, `Pixel-Width Audit`, `Font Metric Calibration`, `PNG Texture Recipes`) แยกไว้ใน [Planned Design Notes](docs/ARCHITECTURE.th.md#planned-design-notes)
+- **[Build-Time Dual-Mode Thai Shaping](docs/ARCHITECTURE.th.md#build-time-dual-mode-thai-shaping)** — เก็บไฟล์แปล Pure Unicode แล้วเรียงอักษรไทยตอน Build แบบ 2 โหมด (`FixedSlot` 1:1 ไบต์ vs `FlexibleSlot`) แทนการฉีด DLL ตอนรันเกม
+- **[Semantic In-Place Manifest Patching](docs/ARCHITECTURE.th.md#semantic-in-place-manifest-patching)** — แก้เฉพาะ Entry ที่เปลี่ยน + `.hash` MD5 ปลดล็อก `static_ui` ครบ 100% โดยไม่ทับแพ็คอื่น
+- **[Real-Glyph Pixel-Width Audit](docs/ARCHITECTURE.th.md#real-glyph-pixel-width-audit)** — วัดความกว้างพิกเซลจริงจากไฟล์ `.ttf` (`audit --ttf`) เตือนปุ่มบรรทัดเดียวล้นก่อนปล่อยแพ็ค
+- **[Binary Font-Metric Calibration](docs/ARCHITECTURE.th.md#binary-font-metric-calibration)** — ปรับ `TMP_FontAsset` `m_FaceInfo` ในไฟล์ฟอนต์ตอน Build โดยไม่ฉีด DLL และไม่แก้ Prefab
+- **[Declarative PNG Texture Recipes](docs/ARCHITECTURE.th.md#declarative-png-texture-recipes)** — แจกเฉพาะ PNG + `textures.json` แล้ว Encode ตรงตาม Header ของ `Texture2D` จริง (`BC7`/`DXT5`/`RGBA32`)
 
 ## สเปกและการแพ็กเกจ
 

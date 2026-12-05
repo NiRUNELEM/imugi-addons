@@ -1,6 +1,8 @@
 mod engines;
+mod glyph_audit;
 mod migrate;
 mod pack_builder;
+mod review;
 mod schema;
 mod yooasset_core;
 
@@ -66,6 +68,14 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     let mut json_progress = false;
     let mut prune_legacy = false;
     let mut force = false;
+    let mut dry_run = false;
+    let mut strip_zwsp = false;
+    let mut ttf_path: Option<PathBuf> = None;
+    let mut px_size = 24.0f32;
+    let mut page_size = 100usize;
+    let mut filter = String::new();
+    let mut limit = 50usize;
+    let mut default_status: Option<String> = None;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -99,6 +109,23 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             "--json-progress" => { json_progress = true; i += 1; }
             "--prune-legacy" => { prune_legacy = true; i += 1; }
             "--force" => { force = true; i += 1; }
+            "--dry-run" => { dry_run = true; i += 1; }
+            "--strip-zwsp" => { strip_zwsp = true; i += 1; }
+            "--ttf" if i + 1 < args.len() => { ttf_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--px" if i + 1 < args.len() => {
+                px_size = args[i + 1].parse::<f32>().map_err(|e| format!("Invalid --px value: {e}"))?;
+                i += 2;
+            }
+            "--page-size" if i + 1 < args.len() => {
+                page_size = args[i + 1].parse::<usize>().map_err(|e| format!("Invalid --page-size value: {e}"))?;
+                i += 2;
+            }
+            "--filter" if i + 1 < args.len() => { filter = args[i + 1].clone(); i += 2; }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse::<usize>().map_err(|e| format!("Invalid --limit value: {e}"))?;
+                i += 2;
+            }
+            "--default-status" if i + 1 < args.len() => { default_status = Some(args[i + 1].clone()); i += 2; }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -150,6 +177,9 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             if out_path.as_os_str().is_empty() { out_path = PathBuf::from("delta.jsonl"); }
             emit_progress(json_progress, 0.25, "Migrating translations across builds...");
             let rep = migrate::run_migrate(&extracted_path, &master_path, overlay_path.as_deref(), &out_path, !prune_legacy)?;
+            if strip_zwsp {
+                let _ = migrate::run_sanitize(&master_path, None, default_status.as_deref(), &[])?;
+            }
             let summary = format!(
                 "Migrated {}/{} (exact={}, source={}, overlay={}, changed={}, rejected={}) | delta={} -> {}",
                 rep.carried_exact + rep.carried_by_source + rep.carried_overlay,
@@ -195,33 +225,95 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
+        "sanitize" => {
+            if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
+            let (_, _, custom_dict) = read_driver_config_overrides(driver_config_path.as_deref());
+            emit_progress(json_progress, 0.30, "Sanitizing translation_master.json to Pure-Unicode imugi-master-v2...");
+            let out_opt = (!out_path.as_os_str().is_empty()).then_some(out_path.as_path());
+            let rep = migrate::run_sanitize(&master_path, out_opt, default_status.as_deref(), &custom_dict)?;
+            let summary = format!(
+                "Sanitized {} entries (zwsp_entries={}, zwsp_chars={}, normalized={}, status_set={})",
+                rep.total_entries, rep.zwsp_stripped_entries, rep.zwsp_chars_removed, rep.normalized_entries, rep.status_populated
+            );
+            if json_progress {
+                println!("{}", serde_json::json!({
+                    "event": "done", "summary": summary,
+                    "total_entries": rep.total_entries,
+                    "zwsp_stripped_entries": rep.zwsp_stripped_entries,
+                    "zwsp_chars_removed": rep.zwsp_chars_removed,
+                    "normalized_entries": rep.normalized_entries,
+                    "status_populated": rep.status_populated,
+                }));
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
+        "export-review" => {
+            if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
+            if out_path.as_os_str().is_empty() { out_path = PathBuf::from("review.html"); }
+            emit_progress(json_progress, 0.30, "Exporting paginated standalone review.html...");
+            let rows = review::run_export_review(&master_path, &out_path, page_size)?;
+            let summary = format!("Exported {rows} entries ({page_size}/page) -> {}", out_path.display());
+            if json_progress {
+                println!("{}", serde_json::json!({ "event": "done", "rows": rows, "page_size": page_size, "out": out_path.display().to_string(), "summary": summary }));
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
+        "extract-textures" => {
+            if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
+            if out_path.as_os_str().is_empty() { out_path = PathBuf::from("textures_out"); }
+            emit_progress(json_progress, 0.25, "Extracting read-only Texture2D assets & textures.json...");
+            let cnt = engines::yoo_textures::extract_textures(&game_dir, driver_config_path.as_deref(), &out_path, &filter, limit)?;
+            let summary = format!("Extracted {cnt} texture(s) -> {}", out_path.display());
+            if json_progress {
+                println!("{}", serde_json::json!({ "event": "done", "textures": cnt, "out": out_path.display().to_string(), "summary": summary }));
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
         "audit" => {
             if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
             emit_progress(json_progress, 0.35, "Auditing translation_master.json quality gates...");
             let rep = migrate::run_audit(&master_path)?;
+            let glyph_rep = match ttf_path.as_deref() {
+                Some(ttf) => Some(glyph_audit::audit_pixel_budget(&master_path, ttf, px_size)?),
+                None => None,
+            };
+            let missing_glyphs = glyph_rep.as_ref().map(|g| g.missing_glyphs).unwrap_or(0);
+            let px_over_budget = glyph_rep.as_ref().map(|g| g.px_over_budget).unwrap_or(0);
+            let total_blocking = rep.total_issues + missing_glyphs;
             let summary = format!(
-                "Audit {}: {} entries | issues={} (ascii={}, braces={}, static_zwsp={}, backticks={}, empty_tags={}, cjk={}, invalid_thai={}, max_bytes={})",
-                if rep.total_issues == 0 { "PASS" } else { "FAIL" },
-                rep.total_entries, rep.total_issues,
+                "Audit {}: {} entries | issues={} (ascii={}, braces={}, static_zwsp={}, backticks={}, empty_tags={}, cjk={}, invalid_thai={}, max_bytes={}, missing_glyphs={}, px_over_budget={})",
+                if total_blocking == 0 { "PASS" } else { "FAIL" },
+                rep.total_entries, total_blocking,
                 rep.ascii_translated, rep.broken_braces, rep.static_ui_zwsp,
                 rep.backtick_quotes, rep.empty_richtext, rep.garbled_cjk,
-                rep.invalid_thai, rep.max_bytes_exceeded
+                rep.invalid_thai, rep.max_bytes_exceeded, missing_glyphs, px_over_budget
             );
             if json_progress {
                 println!("{}", serde_json::json!({
-                    "event": "done", "summary": summary, "pass": rep.total_issues == 0,
-                    "total_entries": rep.total_entries, "total_issues": rep.total_issues,
+                    "event": "done", "summary": summary, "pass": total_blocking == 0,
+                    "total_entries": rep.total_entries, "total_issues": total_blocking,
                     "ascii_translated": rep.ascii_translated, "broken_braces": rep.broken_braces,
                     "static_ui_zwsp": rep.static_ui_zwsp, "backtick_quotes": rep.backtick_quotes,
                     "empty_richtext": rep.empty_richtext, "garbled_cjk": rep.garbled_cjk,
                     "invalid_thai": rep.invalid_thai, "max_bytes_exceeded": rep.max_bytes_exceeded,
+                    "missing_glyphs": missing_glyphs, "px_over_budget": px_over_budget,
                     "samples": rep.samples,
+                    "glyph_samples": glyph_rep.as_ref().map(|g| &g.samples),
                 }));
             } else {
                 println!("{summary}");
                 for s in &rep.samples { println!("  - {s}"); }
+                if let Some(ref g) = glyph_rep {
+                    for s in &g.samples { println!("  - {s}"); }
+                }
             }
-            if rep.total_issues > 0 {
+            if total_blocking > 0 {
                 return Err(summary);
             }
             Ok(())
@@ -293,17 +385,20 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             } else {
                 return Err("--master or --pack-dir is required".into());
             };
-            std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
+            if !dry_run {
+                std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
+            }
             let resolved_eng = engines::resolve_engine(&game_dir, &engine)?;
             let mut cb = |pct: f32, m: &str| emit_progress(true, pct, m);
             let (eng, files_n, strings_n) = if resolved_eng == "yooasset_v231" {
-                let (fn_cnt, st_cnt) = engines::yooasset::build_patch(
+                let (fn_cnt, st_cnt) = engines::yooasset::build_patch_with_opts(
                     &game_dir,
                     &eff_pack_dir,
                     eff_master.as_deref(),
                     &out_path,
                     &target_lang,
                     driver_config_path.as_deref(),
+                    dry_run,
                     &mut cb,
                 )?;
                 (resolved_eng, fn_cnt, st_cnt)
@@ -316,18 +411,27 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 } else {
                     engines::build_master_from_overlay(&game_dir, &eff_pack_dir, &resolved_eng, &source_lang, &mut cb)?
                 };
-                engines::build_engine_overrides(
-                    &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &custom_dictionary, &out_path, &mut cb,
-                )?
+                if dry_run {
+                    let planned = master.entries.values().filter(|e| !e.target.trim().is_empty() && e.target != e.source).count();
+                    (resolved_eng, 1, planned)
+                } else {
+                    engines::build_engine_overrides(
+                        &game_dir, &resolved_eng, &master, &source_lang, &target_lang, &custom_dictionary, &out_path, &mut cb,
+                    )?
+                }
             };
-            let summary = format!("Staged {files_n} file(s), {strings_n} strings ({eng}) -> {}", out_path.display());
+            let summary = if dry_run {
+                format!("Dry-run OK: {files_n} file(s), {strings_n} strings ({eng})")
+            } else {
+                format!("Staged {files_n} file(s), {strings_n} strings ({eng}) -> {}", out_path.display())
+            };
             println!("{}", serde_json::json!({
-                "event": "done", "engine": eng, "files": files_n, "strings": strings_n,
+                "event": "done", "engine": eng, "dry_run": dry_run, "files": files_n, "strings": strings_n,
                 "out": out_path.display().to_string(), "summary": summary,
             }));
             Ok(())
         }
-        _ => Err("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|audit|build-pack|build-patch> [options]".into()),
+        _ => Err("Usage: imugi-toolkit <capabilities|probe|extract|migrate|merge|sanitize|audit|export-review|extract-textures|build-pack|build-patch> [options]".into()),
     }
 }
 

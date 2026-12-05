@@ -1,5 +1,6 @@
 pub mod godot_json;
 pub mod rpgmaker;
+pub mod yoo_textures;
 pub mod yooasset;
 
 use crate::schema::{MasterDocument, OriginDocument, ProbeResult, ORIGIN_SCHEMA_V2};
@@ -134,6 +135,7 @@ pub fn build_master_from_overlay(
     }
     Ok(MasterDocument {
         format: crate::schema::MASTER_FORMAT_V2.into(),
+        custom_dictionary: Vec::new(),
         entries,
     })
 }

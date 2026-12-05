@@ -186,7 +186,7 @@ pub fn check_translation_integrity(source: &str, target: &str) -> Result<(), Str
 
 fn load_master_doc(path: &Path) -> Result<MasterDocument, String> {
     if !path.is_file() {
-        return Ok(MasterDocument { format: MASTER_FORMAT_V2.into(), entries: BTreeMap::new() });
+        return Ok(MasterDocument { format: MASTER_FORMAT_V2.into(), custom_dictionary: Vec::new(), entries: BTreeMap::new() });
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("Read master {}: {e}", path.display()))?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}'))
@@ -422,6 +422,7 @@ pub fn run_migrate(
     };
     let next_doc = MasterDocument {
         format: next_fmt,
+        custom_dictionary: base_master.custom_dictionary,
         entries: next_entries,
     };
     crate::schema::write_json_atomic(master_path, &next_doc)?;
@@ -630,6 +631,75 @@ pub fn run_audit(master_path: &Path) -> Result<AuditSummary, String> {
     Ok(rep)
 }
 
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct SanitizeSummary {
+    pub total_entries: usize,
+    pub zwsp_stripped_entries: usize,
+    pub zwsp_chars_removed: usize,
+    pub normalized_entries: usize,
+    pub status_populated: usize,
+}
+
+/// Upgrades a legacy v1 or dirty master into Pure-Unicode `imugi-master-v2`:
+/// strips all `U+200B`, normalizes Thai Unicode, normalizes backtick quotes,
+/// and populates `status` / `custom_dictionary` cleanly.
+pub fn run_sanitize(
+    master_path: &Path,
+    out_path: Option<&Path>,
+    default_status: Option<&str>,
+    extra_dictionary: &[String],
+) -> Result<SanitizeSummary, String> {
+    if !master_path.is_file() {
+        return Err(format!("Master file not found: {}", master_path.display()));
+    }
+    let mut doc = load_master_doc(master_path)?;
+    doc.format = MASTER_FORMAT_V2.into();
+    for term in extra_dictionary {
+        let t = term.trim();
+        if !t.is_empty() && !doc.custom_dictionary.iter().any(|x| x == t) {
+            doc.custom_dictionary.push(t.to_string());
+        }
+    }
+
+    let mut rep = SanitizeSummary {
+        total_entries: doc.entries.len(),
+        ..SanitizeSummary::default()
+    };
+
+    for e in doc.entries.values_mut() {
+        let zwsp_cnt = e.target.matches('\u{200B}').count();
+        let mut cleaned = if zwsp_cnt > 0 {
+            rep.zwsp_stripped_entries += 1;
+            rep.zwsp_chars_removed += zwsp_cnt;
+            e.target.replace('\u{200B}', "")
+        } else {
+            e.target.clone()
+        };
+        if cleaned.contains("``") {
+            cleaned = cleaned.replace("``", "\"");
+        }
+        let norm = thai_shaper::normalize_thai_unicode(&cleaned);
+        if norm != e.target {
+            if norm != cleaned {
+                rep.normalized_entries += 1;
+            }
+            e.target = norm;
+        }
+        if e.status.is_none() {
+            if let Some(st) = default_status {
+                if !e.target.trim().is_empty() && e.target != e.source {
+                    e.status = Some(st.to_string());
+                    rep.status_populated += 1;
+                }
+            }
+        }
+    }
+
+    let dst = out_path.unwrap_or(master_path);
+    crate::schema::write_json_atomic(dst, &doc)?;
+    Ok(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,7 +822,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let master_p = dir.join("translation_master.json");
-        let mut doc = MasterDocument { format: MASTER_FORMAT_V2.into(), entries: BTreeMap::new() };
+        let mut doc = MasterDocument { format: MASTER_FORMAT_V2.into(), custom_dictionary: Vec::new(), entries: BTreeMap::new() };
         doc.entries.insert("k_rev".into(), MasterEntry {
             kind: "gameplay".into(), source: "剣".into(), target: "ดาบที่ตรวจแล้ว".into(), status: Some("reviewed".into()), ..Default::default()
         });
@@ -799,7 +869,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let master_p = dir.join("translation_master.json");
-        let mut doc = MasterDocument { format: MASTER_FORMAT_V2.into(), entries: BTreeMap::new() };
+        let mut doc = MasterDocument { format: MASTER_FORMAT_V2.into(), custom_dictionary: Vec::new(), entries: BTreeMap::new() };
         doc.entries.insert("k_ee".into(), MasterEntry {
             kind: "gameplay".into(), source: "母".into(), target: "เเม่".into(), ..Default::default()
         });
@@ -879,6 +949,31 @@ mod tests {
         assert_eq!(doc.entries["k_empty_ov"].target, "แหวนเพลิงจากโอเวอร์เลย์");
         assert_eq!(doc.entries["k_empty_ov"].status, None);
         assert_eq!(doc.entries["k_empty_src"].target, "ยาฟื้นพลัง");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_strips_zwsp_normalizes_thai_and_upgrades_v1_to_v2() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("imugi_sanitize_{ns}"));
+        fs::create_dir_all(&dir).unwrap();
+        let mp = dir.join("translation_master.json");
+        fs::write(&mp, r#"{
+            "format": "azure-imugi-master-v1",
+            "entries": {
+                "k1": { "kind": "gameplay", "source": "水", "target": "นำ้\u200bสด" }
+            }
+        }"#).unwrap();
+        let rep = run_sanitize(&mp, None, Some("machine"), &["อาซูร์โปรมีเลีย".into()]).unwrap();
+        assert_eq!(rep.zwsp_stripped_entries, 1);
+        assert_eq!(rep.zwsp_chars_removed, 1);
+        assert_eq!(rep.status_populated, 1);
+        let doc = load_master_doc(&mp).unwrap();
+        assert_eq!(doc.format, MASTER_FORMAT_V2);
+        assert_eq!(doc.custom_dictionary, vec!["อาซูร์โปรมีเลีย"]);
+        assert_eq!(doc.entries["k1"].target, "น้ำสด");
+        assert_eq!(doc.entries["k1"].status.as_deref(), Some("machine"));
+        assert_eq!(run_audit(&mp).unwrap().total_issues, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

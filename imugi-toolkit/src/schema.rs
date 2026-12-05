@@ -86,6 +86,8 @@ pub struct MasterEntry {
 pub struct MasterDocument {
     #[serde(default = "default_master_fmt")]
     pub format: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_dictionary: Vec<String>,
     #[serde(default)]
     pub entries: BTreeMap<String, MasterEntry>,
 }
