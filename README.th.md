@@ -4,13 +4,13 @@
 
 คลังแคตตาล็อกและซอร์สโค้ด Add-on สำหรับ [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub)
 
-> **หมายเหตุ:** Imugi Toolkit อยู่ระหว่างการทดสอบและพัฒนา คำสั่ง CLI และโครงสร้างภายในอาจมีการปรับเปลี่ยนก่อนรุ่นเสถียร `v1.1.0`
+> **หมายเหตุ:** Imugi Toolkit อยู่ระหว่างการพัฒนาอย่างต่อเนื่อง คำสั่ง CLI และโครงสร้างภายในอาจมีการปรับเปลี่ยนระหว่างรุ่นย่อย
 
 ## Add-on ที่มีในคลัง
 
 | Add-on | ประเภท | เวอร์ชัน | เอนจินที่รองรับ | ซอร์สโค้ด | Release |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.0` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.0](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.0) |
+| Imugi Toolkit (`imugi-toolkit`) | `toolkit` | `1.1.2` | YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON | [`imugi-toolkit/`](imugi-toolkit/) | [imugi-toolkit-v1.1.2](https://github.com/NiRUNELEM/imugi-addons/releases/tag/imugi-toolkit-v1.1.2) |
 
 ## เครื่องมือใน Imugi Toolkit
 
