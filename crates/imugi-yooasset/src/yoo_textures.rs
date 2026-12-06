@@ -1,4 +1,4 @@
-use crate::engines::yooasset::{
+use crate::yooasset::{
     find_default_package_segments, find_manifest, load_vstring_pack_path, locate_unity_data_dir,
     resolve_explicit_keys_path, safe_stage_path, YooAssetConfig,
 };
@@ -213,7 +213,7 @@ pub fn extract_textures(
             let Ok(rgba) = texture2d::decode_to_rgba(info.width, info.height, info.format, img_bytes) else {
                 continue;
             };
-            let safe_name = crate::schema::sanitize_slug(&info.name, &format!("tex_{extracted}"));
+            let safe_name = imugi_core::schema::sanitize_slug(&info.name, &format!("tex_{extracted}"));
             let rel_png = format!("textures/{safe_name}.png");
             texture2d::save_png_rgba(&out_dir.join(&rel_png), info.width, info.height, &rgba)?;
             recipes.textures.push(TextureRecipe {
@@ -226,7 +226,7 @@ pub fn extract_textures(
         }
     }
 
-    crate::schema::write_json_atomic(&out_dir.join("textures.json"), &recipes)?;
+    imugi_core::schema::write_json_atomic(&out_dir.join("textures.json"), &recipes)?;
     Ok(extracted)
 }
 

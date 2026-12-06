@@ -1,7 +1,7 @@
 use crate::schema::{
     MasterDocument, MasterEntry, OriginDocument, QueueRecord, MASTER_FORMAT_V1, MASTER_FORMAT_V2,
 };
-use crate::yooasset_core::thai_shaper;
+use crate::thai_shaper;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};

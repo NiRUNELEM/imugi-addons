@@ -1,4 +1,3 @@
-use crate::engines;
 use crate::schema::{MasterDocument, ModPackMeta, PACK_SCHEMA_V2};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -29,6 +28,7 @@ pub struct PackBuildArgs {
     pub target_game_version: String,
     pub supported_game_versions: Vec<String>,
     pub custom_dictionary: Vec<String>,
+    pub source_tool: String,
 }
 
 #[derive(Serialize)]
@@ -74,10 +74,14 @@ fn zip_directory_ps(src_dir: &Path, dst_zip: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_override_mod_pack(
+pub fn build_override_mod_pack<F>(
     args: &PackBuildArgs,
+    build_overrides: F,
     on_prog: &mut dyn FnMut(f32, &str),
-) -> Result<(PathBuf, String, usize, usize), String> {
+) -> Result<(PathBuf, String, usize, usize), String>
+where
+    F: FnOnce(&MasterDocument, &Path, &mut dyn FnMut(f32, &str)) -> Result<(String, usize, usize), String>,
+{
     let raw_master = fs::read_to_string(&args.master_path)
         .map_err(|e| format!("Read master {}: {e}", args.master_path.display()))?;
     let master: MasterDocument = serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
@@ -95,9 +99,7 @@ pub fn build_override_mod_pack(
     fs::create_dir_all(&override_root).map_err(|e| e.to_string())?;
 
     let res = (|| -> Result<(PathBuf, String, usize, usize), String> {
-        let (eng, files_n, strings_n) = engines::build_engine_overrides(
-            &args.game_dir, &args.engine, &master, &args.source_lang, &args.target_lang, &args.custom_dictionary, &override_root, on_prog,
-        )?;
+        let (eng, files_n, strings_n) = build_overrides(&master, &override_root, on_prog)?;
         let dst_master = pack_sub.join("translation_master.json");
         fs::copy(&args.master_path, &dst_master).map_err(|e| format!("Copy master failed: {e}"))?;
         let master_sha = crate::schema::sha256_file_hex(&dst_master)?;
@@ -138,7 +140,10 @@ pub fn build_override_mod_pack(
             fonts_dir: None,
             channel_url: None,
             master_sha256: Some(master_sha.clone()),
-            translation_source: Some(format!("imugi-toolkit ({eng})")),
+            translation_source: Some(format!(
+                "{} ({eng})",
+                if args.source_tool.trim().is_empty() { "imugi-toolkit" } else { args.source_tool.trim() }
+            )),
             description: format!("Generated override pack ({files_n} files, {strings_n} strings)"),
         };
         crate::schema::write_json_atomic(&stage.join("pack.json"), &meta)?;
@@ -178,42 +183,48 @@ mod tests {
         let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let tmp = std::env::temp_dir().join(format!("imugi_ext_pack_{ns}"));
         let game = tmp.join("game");
-        fs::create_dir_all(game.join("data")).unwrap();
-        fs::write(game.join("data/System.json"), r#"{"gameTitle":"TestRPG","versionId":7}"#).unwrap();
-        fs::write(game.join("data/Actors.json"), r#"[null,{"id":1,"name":"勇者"}]"#).unwrap();
+        fs::create_dir_all(&game).unwrap();
 
         let master_p = tmp.join("translation_master.json");
         let mut m = MasterDocument::default();
-        m.entries.insert("rpg:data/Actors.json#1.name".into(), MasterEntry {
-            kind: "rpg_database".into(), category: "03_items_skills".into(), hash: 0, source: "勇者".into(), target: "ผู้กล้าแห่งอาซูร์โปรมีเลียผู้เดินทางไกล".into(), ..Default::default()
+        m.entries.insert("ui:title".into(), MasterEntry {
+            kind: "text".into(), category: "ui".into(), hash: 0, source: "Title".into(), target: "หน้าหลัก".into(), ..Default::default()
         });
         crate::schema::write_json_atomic(&master_p, &m).unwrap();
+
+        let write_mock = |doc: &MasterDocument, ov_root: &Path, _cb: &mut dyn FnMut(f32, &str)| -> Result<(String, usize, usize), String> {
+            let out = ov_root.join("data").join("strings.json");
+            crate::schema::write_json_atomic(&out, &doc.entries)?;
+            Ok(("mock_engine".into(), 1, doc.entries.len()))
+        };
 
         let out_dir = tmp.join("out_pack_dir");
         let args_dir = PackBuildArgs {
             game_dir: game.clone(), engine: "auto".into(), master_path: master_p.clone(), out_path: out_dir.clone(),
-            pack_id: "test-rpg-th".into(), name: "TestRPG (TH)".into(), author: "NiRU".into(),
-            target_instance_id: "test-rpg".into(), game_exe: "Game.exe".into(), server: "JP".into(),
+            pack_id: "test-game-th".into(), name: "TestGame (TH)".into(), author: "NiRU".into(),
+            target_instance_id: "test-game".into(), game_exe: "Game.exe".into(), server: "JP".into(),
             source_lang: "jp".into(), target_lang: "th".into(), pack_version: "1.0.0".into(),
             target_game_version: "7".into(), supported_game_versions: vec!["6".into()],
-            custom_dictionary: vec!["อาซูร์โปรมีเลีย".into()],
+            custom_dictionary: Vec::new(),
+            source_tool: "imugi-toolkit".into(),
         };
-        let (_, _, f_d, s_d) = build_override_mod_pack(&args_dir, &mut |_, _| {}).unwrap();
+        let (_, _, f_d, s_d) = build_override_mod_pack(&args_dir, write_mock, &mut |_, _| {}).unwrap();
         assert_eq!((f_d, s_d), (1, 1));
-        let ov_actors = fs::read_to_string(out_dir.join("pack/override/data/Actors.json")).unwrap();
-        assert!(ov_actors.contains("อาซูร์โปรมีเลีย"), "build-pack must respect custom_dictionary: {ov_actors}");
-        assert!(ov_actors.contains('\u{200B}'), "build-pack must wrap long Thai text: {ov_actors}");
+        assert!(out_dir.join("pack.json").is_file());
+        assert!(out_dir.join("pack/pack_manifest.json").is_file());
+        assert!(out_dir.join("pack/override/data/strings.json").is_file());
 
-        let out_zip = tmp.join("test-rpg-th.imugi.zip");
+        let out_zip = tmp.join("test-game-th.imugi.zip");
         let args = PackBuildArgs {
             game_dir: game, engine: "auto".into(), master_path: master_p, out_path: out_zip.clone(),
-            pack_id: "test-rpg-th".into(), name: "TestRPG (TH)".into(), author: "NiRU".into(),
-            target_instance_id: "test-rpg".into(), game_exe: "Game.exe".into(), server: "JP".into(),
+            pack_id: "test-game-th".into(), name: "TestGame (TH)".into(), author: "NiRU".into(),
+            target_instance_id: "test-game".into(), game_exe: "Game.exe".into(), server: "JP".into(),
             source_lang: "jp".into(), target_lang: "th".into(), pack_version: "1.0.0".into(),
             target_game_version: "7".into(), supported_game_versions: vec!["6".into()],
-            custom_dictionary: vec!["อาซูร์โปรมีเลีย".into()],
+            custom_dictionary: Vec::new(),
+            source_tool: "imugi-toolkit".into(),
         };
-        let (dst, sha, files_n, strings_n) = build_override_mod_pack(&args, &mut |_, _| {}).unwrap();
+        let (dst, sha, files_n, strings_n) = build_override_mod_pack(&args, write_mock, &mut |_, _| {}).unwrap();
         assert_eq!(dst, out_zip);
         assert_eq!(sha.len(), 64);
         assert_eq!((files_n, strings_n), (1, 1));

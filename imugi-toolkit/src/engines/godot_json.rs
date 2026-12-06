@@ -1,5 +1,5 @@
-use crate::schema::{MasterDocument, OriginEntry, ProbeResult};
-use crate::yooasset_core::thai_shaper;
+use imugi_core::schema::{MasterDocument, OriginEntry, ProbeResult};
+use imugi_core::thai_shaper;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -283,7 +283,7 @@ pub fn build_overrides(
             }
             if changed > 0 {
                 let out_txt = serialize_csv_rfc4180(&rows, had_bom);
-                crate::schema::write_bytes_atomic(&dst, out_txt.as_bytes())?;
+                imugi_core::schema::write_bytes_atomic(&dst, out_txt.as_bytes())?;
                 files_written += 1;
                 strings_replaced += changed;
             }
@@ -293,7 +293,7 @@ pub fn build_overrides(
             let mut changed = 0usize;
             walk_json_strings(&mut val, rel, "", None, Some(master), is_thai, custom_dictionary, &mut changed);
             if changed > 0 {
-                crate::schema::write_json_atomic(&dst, &val)?;
+                imugi_core::schema::write_json_atomic(&dst, &val)?;
                 files_written += 1;
                 strings_replaced += changed;
             }
@@ -306,7 +306,7 @@ pub fn build_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::MasterEntry;
+    use imugi_core::schema::MasterEntry;
 
     #[test]
     fn godot_csv_and_nested_json_extract_repack_roundtrip() {

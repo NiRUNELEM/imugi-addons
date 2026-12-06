@@ -1,12 +1,17 @@
 pub mod godot_json;
 pub mod rpgmaker;
-pub mod yoo_textures;
-pub mod yooasset;
 
-use crate::schema::{MasterDocument, OriginDocument, ProbeResult, ORIGIN_SCHEMA_V2};
+use imugi_core::schema::{
+    write_json_atomic, MasterDocument, MasterEntry, OriginDocument, ProbeResult, MASTER_FORMAT_V2,
+    ORIGIN_SCHEMA_V2,
+};
 use std::path::Path;
 
+#[cfg(feature = "yooasset")]
 pub const SUPPORTED_ENGINES: &[&str] = &["yooasset_v231", "rpgmaker_mv_mz", "godot_csv_json"];
+
+#[cfg(not(feature = "yooasset"))]
+pub const SUPPORTED_ENGINES: &[&str] = &["rpgmaker_mv_mz", "godot_csv_json"];
 
 pub fn probe_auto(game_dir: &Path) -> ProbeResult {
     if !game_dir.is_dir() {
@@ -20,9 +25,16 @@ pub fn probe_auto(game_dir: &Path) -> ProbeResult {
             summary: format!("Folder not found: {}", game_dir.display()),
         };
     }
-    if let Some(r) = yooasset::probe(game_dir) { return r; }
-    if let Some(r) = rpgmaker::probe(game_dir) { return r; }
-    if let Some(r) = godot_json::probe(game_dir) { return r; }
+    #[cfg(feature = "yooasset")]
+    if let Some(r) = imugi_yooasset::yooasset::probe(game_dir) {
+        return r;
+    }
+    if let Some(r) = rpgmaker::probe(game_dir) {
+        return r;
+    }
+    if let Some(r) = godot_json::probe(game_dir) {
+        return r;
+    }
     ProbeResult {
         detected: false,
         engine: "unknown".into(),
@@ -30,7 +42,11 @@ pub fn probe_auto(game_dir: &Path) -> ProbeResult {
         game_version: String::new(),
         executable_name: String::new(),
         file_count: 0,
-        summary: "No supported engine files detected (expected YooAsset 2.3.1, RPG Maker MV/MZ, or Godot CSV/JSON)".into(),
+        summary: if cfg!(feature = "yooasset") {
+            "No supported engine files detected (expected YooAsset 2.3.1, RPG Maker MV/MZ, or Godot CSV/JSON)".into()
+        } else {
+            "No supported engine files detected (expected RPG Maker MV/MZ or Godot CSV/JSON)".into()
+        },
     }
 }
 
@@ -58,16 +74,31 @@ pub fn run_extract_engine(
     let resolved = resolve_engine(game_dir, engine_opt)?;
 
     let (origin, base_ver, stream_ver) = match resolved.as_str() {
-        "yooasset_v231" => yooasset::extract_native(game_dir, source_lang, driver_config_path, on_prog)?,
+        #[cfg(feature = "yooasset")]
+        "yooasset_v231" => {
+            imugi_yooasset::yooasset::extract_native(game_dir, source_lang, driver_config_path, on_prog)?
+        }
+        #[cfg(not(feature = "yooasset"))]
+        "yooasset_v231" => {
+            let _ = driver_config_path;
+            return Err("YooAsset 2.3.1 support is disabled in this build (enable the `yooasset` feature or use `imugi-yooasset`)".into());
+        }
         "rpgmaker_mv_mz" => {
+            let _ = driver_config_path;
             let (o, v) = rpgmaker::extract(game_dir, on_prog)?;
             (o, v.clone(), v)
         }
         "godot_csv_json" => {
+            let _ = driver_config_path;
             let (o, v) = godot_json::extract(game_dir, source_lang, on_prog)?;
             (o, v.clone(), v)
         }
-        other => return Err(format!("Unsupported engine '{other}' (expected auto, yooasset_v231, rpgmaker_mv_mz, godot_csv_json)")),
+        other => {
+            return Err(format!(
+                "Unsupported engine '{other}' (expected auto, {})",
+                SUPPORTED_ENGINES.join(", ")
+            ));
+        }
     };
 
     let doc = OriginDocument {
@@ -81,7 +112,7 @@ pub fn run_extract_engine(
         unique_strings: origin.len(),
         origin,
     };
-    crate::schema::write_json_atomic(out_path, &doc)?;
+    write_json_atomic(out_path, &doc)?;
     Ok(doc)
 }
 
@@ -117,16 +148,19 @@ pub fn build_master_from_overlay(
     for (k, live_e) in live_entries {
         if let Some(ov_e) = ov_entries.get(&k) {
             if !ov_e.origin.trim().is_empty() && ov_e.origin != live_e.origin {
-                entries.insert(k, crate::schema::MasterEntry {
-                    source: live_e.origin,
-                    target: ov_e.origin.clone(),
-                    kind: live_e.kind,
-                    category: live_e.category,
-                    hash: live_e.hash,
-                    tables: live_e.tables,
-                    max_bytes: live_e.max_bytes,
-                    ..Default::default()
-                });
+                entries.insert(
+                    k,
+                    MasterEntry {
+                        source: live_e.origin,
+                        target: ov_e.origin.clone(),
+                        kind: live_e.kind,
+                        category: live_e.category,
+                        hash: live_e.hash,
+                        tables: live_e.tables,
+                        max_bytes: live_e.max_bytes,
+                        ..Default::default()
+                    },
+                );
             }
         }
     }
@@ -134,7 +168,7 @@ pub fn build_master_from_overlay(
         return Err("No matching translations could be extracted from the older overlay pack".into());
     }
     Ok(MasterDocument {
-        format: crate::schema::MASTER_FORMAT_V2.into(),
+        format: MASTER_FORMAT_V2.into(),
         custom_dictionary: Vec::new(),
         entries,
     })
@@ -154,8 +188,18 @@ pub fn build_engine_overrides(
     let resolved = resolve_engine(game_dir, engine_opt)?;
 
     let (files, strings) = match resolved.as_str() {
-        "rpgmaker_mv_mz" => rpgmaker::build_overrides(game_dir, master, target_lang, custom_dictionary, override_root, on_prog)?,
-        "godot_csv_json" => godot_json::build_overrides(game_dir, master, source_lang, target_lang, custom_dictionary, override_root, on_prog)?,
+        "rpgmaker_mv_mz" => {
+            rpgmaker::build_overrides(game_dir, master, target_lang, custom_dictionary, override_root, on_prog)?
+        }
+        "godot_csv_json" => godot_json::build_overrides(
+            game_dir,
+            master,
+            source_lang,
+            target_lang,
+            custom_dictionary,
+            override_root,
+            on_prog,
+        )?,
         "yooasset_v231" => return Err("Use build-patch for YooAsset 2.3.1 staged patching".into()),
         other => return Err(format!("Unsupported override build engine '{other}'")),
     };

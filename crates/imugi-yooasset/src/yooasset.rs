@@ -1,9 +1,10 @@
-use crate::schema::{OriginEntry, ProbeResult};
 use crate::yooasset_core::{
-    crc32, csv_lang, language_table, mmap_codec, serialized_file, thai_shaper, unity_bundle,
+    crc32, csv_lang, language_table, mmap_codec, serialized_file, unity_bundle,
     vstring_pool::{self, VStringPool},
     yoo_manifest::{BundleManifestUpdate, PackManifestUpdate, YooManifest},
 };
+use imugi_core::schema::{OriginEntry, ProbeResult};
+use imugi_core::thai_shaper;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -289,8 +290,13 @@ pub(crate) fn write_staged_atomic(path: &Path, bytes: &[u8]) -> Result<(), Strin
 }
 
 pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
-    let (data_dir, exe, _) = locate_unity_data_dir(game_dir, None)?;
-    let mf_path = find_manifest(&data_dir, "raw_base_package").ok()?;
+    probe_with_config(game_dir, None)
+}
+
+pub fn probe_with_config(game_dir: &Path, driver_config: Option<&Path>) -> Option<ProbeResult> {
+    let cfg = YooAssetConfig::load_optional(driver_config).ok()?;
+    let (data_dir, exe, _) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())?;
+    let mf_path = find_manifest(&data_dir, &cfg.vstring_package).ok()?;
     let ver = YooManifest::parse_file(&mf_path)
         .map(|m| m.version)
         .unwrap_or_else(|_| "unknown".into());
@@ -1124,7 +1130,7 @@ pub fn build_patch_with_opts(
     let static_mf_path = find_manifest(&data_dir, &cfg.static_package)?;
     let static_mf = YooManifest::parse_file(&static_mf_path)?;
 
-    let texture_recipes = crate::engines::yoo_textures::load_recipes(pack_dir)?;
+    let texture_recipes = crate::yoo_textures::load_recipes(pack_dir)?;
 
     let jp_vstring_path = load_vstring_pack_path(&data_dir, &raw_base_mf, &cfg.vstring_package, cfg.vstring_path_key)?;
     let errs = raw_base_mf.verify_pack_file(&jp_vstring_path)?;
@@ -1234,7 +1240,7 @@ pub fn build_patch_with_opts(
                             }
                         }
                         let ress = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
-                        let _ = crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress)?;
+                        let _ = crate::yoo_textures::prepare_texture_patch(rec, &obj.data, ress)?;
                         found_tex = true;
                     }
                 }
@@ -1682,12 +1688,12 @@ pub fn build_patch_with_opts(
                                     }
                                 }
                                 let ress_slice = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
-                                match crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress_slice)? {
-                                    crate::engines::yoo_textures::TexturePatchTarget::Inline { start, end, bytes } => {
+                                match crate::yoo_textures::prepare_texture_patch(rec, &obj.data, ress_slice)? {
+                                    crate::yoo_textures::TexturePatchTarget::Inline { start, end, bytes } => {
                                         obj.data[start..end].copy_from_slice(&bytes);
                                         seg_dirty = true;
                                     }
-                                    crate::engines::yoo_textures::TexturePatchTarget::Stream { stream_path, offset, bytes } => {
+                                    crate::yoo_textures::TexturePatchTarget::Stream { stream_path, offset, bytes } => {
                                         let want = stream_path.rsplit('/').next().unwrap_or(&stream_path);
                                         let Some(node) = ub.nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(want)) else {
                                             return Err(format!("Missing resS node '{want}' for texture {}", rec.asset_path));
@@ -1956,11 +1962,11 @@ mod tests {
         let tmp = std::env::temp_dir().join("imugi_tk_yoo_locate_test");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join(".res").join("static_package")).unwrap();
-        fs::create_dir_all(tmp.join("AzurPromiliaJP_Data").join("StreamingAssets").join(".res")).unwrap();
+        fs::create_dir_all(tmp.join("SampleGame_Data").join("StreamingAssets").join(".res")).unwrap();
         let (data_dir, exe, rel) = locate_unity_data_dir(&tmp, None).expect("must locate *_Data child");
-        assert_eq!(data_dir, tmp.join("AzurPromiliaJP_Data"));
-        assert_eq!(exe, "AzurPromiliaJP.exe");
-        assert_eq!(rel, PathBuf::from("AzurPromiliaJP_Data"));
+        assert_eq!(data_dir, tmp.join("SampleGame_Data"));
+        assert_eq!(exe, "SampleGame.exe");
+        assert_eq!(rel, PathBuf::from("SampleGame_Data"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

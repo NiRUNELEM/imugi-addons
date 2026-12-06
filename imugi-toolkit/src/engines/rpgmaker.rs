@@ -1,5 +1,5 @@
-use crate::schema::{MasterDocument, OriginEntry, ProbeResult};
-use crate::yooasset_core::thai_shaper;
+use imugi_core::schema::{MasterDocument, OriginEntry, ProbeResult};
+use imugi_core::thai_shaper;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -384,7 +384,7 @@ pub fn build_overrides(
         let n = process_rpg_value(fname, &rel, &mut val, None, Some(master), is_thai, custom_dictionary);
         if n > 0 {
             let dst = override_root.join(prefix.replace('/', "\\")).join(fname);
-            crate::schema::write_json_atomic(&dst, &val)?;
+            imugi_core::schema::write_json_atomic(&dst, &val)?;
             files_written += 1;
             strings_replaced += n;
         }
@@ -396,7 +396,7 @@ pub fn build_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::MasterEntry;
+    use imugi_core::schema::MasterEntry;
 
     #[test]
     fn rpgmaker_extract_and_repack_roundtrip_preserves_structure() {
