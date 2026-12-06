@@ -6,26 +6,26 @@
 
 | Component | Supported | Notes |
 | :--- | :--- | :--- |
-| `imugi-toolkit` (`v1.1.2+`, Hub `v1.2.0+`) | Yes | Multi-engine localization and staged patcher CLI |
-| `crates/imugi-core` | Yes | Shared schemas, QA sanitization, pack builder, review, Thai shaper |
-| `crates/imugi-yooasset` | Yes | Isolated YooAsset 2.3.1 codecs and CLI worker |
-| `addons_catalog.json` | Yes | Add-on catalog with `bundle_sha256`, `exe_sha256`, and `bundle_sig_url` |
+| `imugi-toolkit` (`Latest`) | Yes | Multi-engine localization and staged patcher CLI |
+| `crates/imugi-core` | Yes | Shared schemas, QA checks, pack builder, and Thai shaper |
+| `crates/imugi-yooasset` | Yes | Isolated YooAsset codecs and CLI worker |
+| `addons_catalog.json` | Yes | Add-on catalog with SHA-256 digests and Ed25519 signature URLs |
 
 ## Security Model
 
-- **Workspace & Staging Isolation:** Engine codecs (`imugi-yooasset`) are decoupled from shared schemas/shaping (`imugi-core`). Workers run headless and write patched files only into Hub-supplied `--out-dir` staging folders without touching live game directories.
-- **Config & Path Guards:** Engine `driver_config` fields enforce single-segment folder/package names and safe relative file paths, rejecting `..` traversal, UNC/device paths, and Windows symlinks/reparse points.
-- **Bounds & Atomic I/O:** Binary parsers validate signed counts, offsets, and checked arithmetic to reject malformed bundles cleanly. Archive creation uses explicit System32 PowerShell with environment-variable paths and atomic temp-then-rename writes.
-- **Localization QA:** `translation_master.json` remains pure Unicode; placeholder/RichText parity, byte limits, and `.ttf` glyph widths are audited before packaging.
+- **Engine & Staging Isolation:** Engine codecs (`imugi-yooasset`) remain decoupled from shared core logic (`imugi-core`) and write only to `--out-dir` staging folders.
+- **Path & Config Validation:** Rejects `..` traversal, UNC/device paths, and Windows symlinks/reparse points in `driver_config` and file outputs.
+- **Bounds & Atomic Writes:** Binary parsers validate counts and offsets with checked arithmetic; output packs write via temp-then-rename.
+- **Localization QA:** Keeps `translation_master.json` pure Unicode and verifies tags, placeholders, and `.ttf` glyph widths before packaging.
 
-## Scope & Trust Boundaries
+## Trust Boundaries
 
-- Imugi Hub `v1.2.0+` verifies add-on bundles via `bundle_sha256` and `exe_sha256` plus mandatory Ed25519 `.sig` (`bundle_sig_url`) for official add-ons, and executes workers inside a `Windows AppContainer` zero-network sandbox with scoped DACLs and a pre-resume Win32 Job Object. Only install add-ons from maintainers you trust.
-- Tools operate locally on user-owned installations with zero DLL/HybridCLR injection, zero kernel drivers, and zero Registry edits.
+- Official add-ons are signed with offline Ed25519 (`.sig`) alongside `bundle_sha256` and `exe_sha256`, and executed inside Imugi Hub's zero-network Windows AppContainer sandbox and Job Object.
+- Operates locally on user-owned game files with zero DLL/HybridCLR injection, zero kernel drivers, and zero Registry modifications.
 
 ## Reporting a Vulnerability
 
 - **Private Report (Preferred):** [Open a Security Advisory](https://github.com/NiRUNELEM/imugi-addons/security/advisories/new)
-- **Non-Sensitive Bugs / Parser Issues:** [Open a GitHub Issue](https://github.com/NiRUNELEM/imugi-addons/issues)
+- **Non-Sensitive Bugs:** [Open a GitHub Issue](https://github.com/NiRUNELEM/imugi-addons/issues)
 
-Include the affected crate/command and reproduction steps. Never upload game binaries, archives, decryption keys, or `.release-keys/`.
+Never upload game files, decryption keys, or `.release-keys/`.
