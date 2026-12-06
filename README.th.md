@@ -53,6 +53,10 @@ https://raw.githubusercontent.com/NiRUNELEM/imugi-addons/main/addons_catalog.jso
 - **Language Packs:** [NiRUNELEM/imugi-lang-packs](https://github.com/NiRUNELEM/imugi-lang-packs)
 - **Add-ons:** [NiRUNELEM/imugi-addons](https://github.com/NiRUNELEM/imugi-addons)
 
+## ความปลอดภัย
+
+ดูรายละเอียดเวอร์ชันที่รองรับ การแยก crate ความปลอดภัยของพาธ staging และ parser ขอบเขตความไว้วางใจ และช่องทางแจ้งช่องโหว่ได้ที่ [SECURITY.th.md](SECURITY.th.md) ([English Security Policy](SECURITY.md))
+
 ## ใบอนุญาตและข้อสงวนสิทธิ์
 
 ซอร์สโค้ด Add-on และ metadata ของแคตตาล็อกในรีโพนี้อยู่ภายใต้ [MIT License](LICENSE) เครื่องมือทำงานเฉพาะกับตัวเกมแท้ที่ติดตั้งไว้บนเครื่องของผู้ใช้แล้วเท่านั้น ไม่แจกไฟล์รันเกม ไฟล์เกมต้นฉบับ คีย์ถอดรหัส หรือ DLL ฉีดโค้ด ชื่อเกมและเครื่องหมายการค้าเป็นลิขสิทธิ์ของเจ้าของสิทธิ์นั้นๆ
