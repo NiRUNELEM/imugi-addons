@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 pub const TOOL_ID: &str = "imugi-toolkit";
@@ -136,9 +137,15 @@ pub struct ModPackMeta {
     pub supported_game_versions: Vec<String>,
     pub use_thai_shaper: bool,
     pub master_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_dir: Option<String>,
     pub fonts_dir: Option<String>,
     pub channel_url: Option<String>,
     pub master_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_source: Option<String>,
     pub description: String,
@@ -157,18 +164,41 @@ pub fn emit_progress(json_mode: bool, pct: f32, msg: &str) {
     }
 }
 
-pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
+fn encode_sha256_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
 }
 
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    encode_sha256_hex(Sha256::digest(bytes))
+}
+
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let raw = fs::read(path).map_err(|e| format!("Read failed for {}: {e}", path.display()))?;
-    Ok(sha256_bytes_hex(&raw))
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("Read failed for {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read failed for {}: {e}", path.display())),
+        }
+    }
+    Ok(encode_sha256_hex(hasher.finalize()))
+}
+
+pub fn sibling_tmp_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
 }
 
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -177,11 +207,8 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| format!("Mkdir failed {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("imugi_ext_tmp");
+    let tmp = sibling_tmp_path(path);
     fs::write(&tmp, data).map_err(|e| format!("Write failed {}: {e}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("Replace failed {}: {e}", path.display()))?;
-    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Finalize failed {}: {e}", path.display())
@@ -200,4 +227,86 @@ pub fn sanitize_slug(input: &str, fallback: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches('-');
     if trimmed.is_empty() { fallback.into() } else { trimmed.into() }
+}
+
+pub fn read_driver_config_overrides(path: Option<&Path>) -> (Option<String>, Option<String>, Vec<String>) {
+    let Some(cfg_p) = path else {
+        return (None, None, Vec::new());
+    };
+    let Ok(raw) = fs::read_to_string(cfg_p) else {
+        return (None, None, Vec::new());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+        return (None, None, Vec::new());
+    };
+    let eng = v
+        .get("engine")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let src_lang = v
+        .get("source_lang")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let custom_dict = v
+        .get("custom_dictionary")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    (eng, src_lang, custom_dict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_file_hex_streams_multi_chunk_files_identically_to_bytes() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_sha256_stream_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let empty_p = tmp.join("empty.bin");
+        fs::write(&empty_p, b"").unwrap();
+        assert_eq!(sha256_file_hex(&empty_p).unwrap(), sha256_bytes_hex(b""));
+
+        // 150 KiB spans 3 iterations of the 64 KiB read buffer.
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let large_p = tmp.join("large.bin");
+        fs::write(&large_p, &payload).unwrap();
+        assert_eq!(sha256_file_hex(&large_p).unwrap(), sha256_bytes_hex(&payload));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_bytes_atomic_overwrites_in_place_via_pid_sibling() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_atomic_write_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("state.json");
+
+        let sib = sibling_tmp_path(&target);
+        assert_eq!(
+            sib.file_name().and_then(|n| n.to_str()),
+            Some(format!("state.json.tmp.{}", std::process::id()).as_str())
+        );
+
+        write_bytes_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_bytes_atomic(&target, b"second_longer_payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second_longer_payload");
+        assert!(!sib.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

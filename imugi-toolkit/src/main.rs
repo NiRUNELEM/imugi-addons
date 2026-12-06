@@ -1,46 +1,17 @@
 mod engines;
-mod glyph_audit;
-mod migrate;
-mod pack_builder;
-mod review;
-mod schema;
-mod yooasset_core;
 
-use crate::pack_builder::PackBuildArgs;
-use crate::schema::{emit_progress, ToolCapabilities, CLI_SPEC_VERSION, TOOL_ID, TOOL_VERSION};
+use imugi_core::pack_builder::{self, PackBuildArgs};
+use imugi_core::schema::{
+    emit_progress, read_driver_config_overrides, MasterDocument, ToolCapabilities,
+    CLI_SPEC_VERSION,
+};
+use imugi_core::{glyph_audit, migrate, review};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
-fn read_driver_config_overrides(path: Option<&Path>) -> (Option<String>, Option<String>, Vec<String>) {
-    let Some(cfg_p) = path else {
-        return (None, None, Vec::new());
-    };
-    let Ok(raw) = std::fs::read_to_string(cfg_p) else {
-        return (None, None, Vec::new());
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
-        return (None, None, Vec::new());
-    };
-    let eng = v
-        .get("engine")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let src_lang = v
-        .get("source_lang")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let custom_dict = v
-        .get("custom_dictionary")
-        .and_then(|x| x.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    (eng, src_lang, custom_dict)
-}
+const TOOL_ID: &str = "imugi-toolkit";
+const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = args[1].as_str();
@@ -263,17 +234,25 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "extract-textures" => {
-            if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
-            if out_path.as_os_str().is_empty() { out_path = PathBuf::from("textures_out"); }
-            emit_progress(json_progress, 0.25, "Extracting read-only Texture2D assets & textures.json...");
-            let cnt = engines::yoo_textures::extract_textures(&game_dir, driver_config_path.as_deref(), &out_path, &filter, limit)?;
-            let summary = format!("Extracted {cnt} texture(s) -> {}", out_path.display());
-            if json_progress {
-                println!("{}", serde_json::json!({ "event": "done", "textures": cnt, "out": out_path.display().to_string(), "summary": summary }));
-            } else {
-                println!("{summary}");
+            #[cfg(feature = "yooasset")]
+            {
+                if game_dir.as_os_str().is_empty() { return Err("--game-dir <path> required".into()); }
+                if out_path.as_os_str().is_empty() { out_path = PathBuf::from("textures_out"); }
+                emit_progress(json_progress, 0.25, "Extracting read-only Texture2D assets & textures.json...");
+                let cnt = imugi_yooasset::yoo_textures::extract_textures(&game_dir, driver_config_path.as_deref(), &out_path, &filter, limit)?;
+                let summary = format!("Extracted {cnt} texture(s) -> {}", out_path.display());
+                if json_progress {
+                    println!("{}", serde_json::json!({ "event": "done", "textures": cnt, "out": out_path.display().to_string(), "summary": summary }));
+                } else {
+                    println!("{summary}");
+                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(feature = "yooasset"))]
+            {
+                let _ = (&filter, limit);
+                Err("extract-textures requires the `yooasset` feature (or use the standalone `imugi-yooasset` worker)".into())
+            }
         }
         "audit" => {
             if master_path.as_os_str().is_empty() { return Err("--master <translation_master.json> required".into()); }
@@ -344,9 +323,25 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 source_lang, target_lang, pack_version, target_game_version: eff_ver,
                 supported_game_versions: supported_builds,
                 custom_dictionary,
+                source_tool: TOOL_ID.into(),
             };
             let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
-            let (dst, sha, files_n, strings_n) = pack_builder::build_override_mod_pack(&build_args, &mut cb)?;
+            let (dst, sha, files_n, strings_n) = pack_builder::build_override_mod_pack(
+                &build_args,
+                |master, override_root, prog_cb| {
+                    engines::build_engine_overrides(
+                        &build_args.game_dir,
+                        &build_args.engine,
+                        master,
+                        &build_args.source_lang,
+                        &build_args.target_lang,
+                        &build_args.custom_dictionary,
+                        override_root,
+                        prog_cb,
+                    )
+                },
+                &mut cb,
+            )?;
             if json_progress {
                 println!("{}", serde_json::json!({
                     "event": "done", "out": dst.display().to_string(), "sha256": sha,
@@ -389,21 +384,28 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 std::fs::create_dir_all(&out_path).map_err(|e| format!("Create out-dir {}: {e}", out_path.display()))?;
             }
             let resolved_eng = engines::resolve_engine(&game_dir, &engine)?;
-            let mut cb = |pct: f32, m: &str| emit_progress(true, pct, m);
+            let mut cb = |pct: f32, m: &str| emit_progress(json_progress, pct, m);
             let (eng, files_n, strings_n) = if resolved_eng == "yooasset_v231" {
-                let (fn_cnt, st_cnt) = engines::yooasset::build_patch_with_opts(
-                    &game_dir,
-                    &eff_pack_dir,
-                    eff_master.as_deref(),
-                    &out_path,
-                    &target_lang,
-                    driver_config_path.as_deref(),
-                    dry_run,
-                    &mut cb,
-                )?;
-                (resolved_eng, fn_cnt, st_cnt)
+                #[cfg(feature = "yooasset")]
+                {
+                    let (fn_cnt, st_cnt) = imugi_yooasset::yooasset::build_patch_with_opts(
+                        &game_dir,
+                        &eff_pack_dir,
+                        eff_master.as_deref(),
+                        &out_path,
+                        &target_lang,
+                        driver_config_path.as_deref(),
+                        dry_run,
+                        &mut cb,
+                    )?;
+                    (resolved_eng, fn_cnt, st_cnt)
+                }
+                #[cfg(not(feature = "yooasset"))]
+                {
+                    return Err("YooAsset 2.3.1 patching is disabled in this build (enable the `yooasset` feature or use `imugi-yooasset`)".into());
+                }
             } else {
-                let master: crate::schema::MasterDocument = if let Some(mp) = eff_master {
+                let master: MasterDocument = if let Some(mp) = eff_master {
                     let raw_master = std::fs::read_to_string(&mp)
                         .map_err(|e| format!("Read master {}: {e}", mp.display()))?;
                     serde_json::from_str(raw_master.trim_start_matches('\u{feff}'))
@@ -445,5 +447,76 @@ fn main() {
     if let Err(err) = run_cli(&args) {
         eprintln!("Error: {err}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imugi_core::schema::{write_json_atomic, MasterEntry};
+    use std::fs;
+
+    #[test]
+    fn build_pack_rpgmaker_respects_custom_dictionary_and_wraps_thai() {
+        let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_tk_rpg_pack_{ns}"));
+        let game = tmp.join("game");
+        fs::create_dir_all(game.join("data")).unwrap();
+        fs::write(game.join("data/System.json"), r#"{"gameTitle":"TestRPG","versionId":7}"#).unwrap();
+        fs::write(game.join("data/Actors.json"), r#"[null,{"id":1,"name":"勇者"}]"#).unwrap();
+
+        let master_p = tmp.join("translation_master.json");
+        let mut m = MasterDocument::default();
+        m.entries.insert("rpg:data/Actors.json#1.name".into(), MasterEntry {
+            kind: "rpg_database".into(),
+            category: "03_items_skills".into(),
+            hash: 0,
+            source: "勇者".into(),
+            target: "ผู้กล้าแห่งอาซูร์โปรมีเลียผู้เดินทางไกล".into(),
+            ..Default::default()
+        });
+        write_json_atomic(&master_p, &m).unwrap();
+
+        let out_dir = tmp.join("out_pack_dir");
+        let build_args = PackBuildArgs {
+            game_dir: game,
+            engine: "auto".into(),
+            master_path: master_p,
+            out_path: out_dir.clone(),
+            pack_id: "test-rpg-th".into(),
+            name: "TestRPG (TH)".into(),
+            author: "NiRU".into(),
+            target_instance_id: "test-rpg".into(),
+            game_exe: "Game.exe".into(),
+            server: "JP".into(),
+            source_lang: "jp".into(),
+            target_lang: "th".into(),
+            pack_version: "1.0.0".into(),
+            target_game_version: "7".into(),
+            supported_game_versions: vec!["6".into()],
+            custom_dictionary: vec!["อาซูร์โปรมีเลีย".into()],
+            source_tool: TOOL_ID.into(),
+        };
+        let (_, _, f_d, s_d) = pack_builder::build_override_mod_pack(
+            &build_args,
+            |master, ov_root, cb| {
+                engines::build_engine_overrides(
+                    &build_args.game_dir,
+                    &build_args.engine,
+                    master,
+                    &build_args.source_lang,
+                    &build_args.target_lang,
+                    &build_args.custom_dictionary,
+                    ov_root,
+                    cb,
+                )
+            },
+            &mut |_, _| {},
+        ).unwrap();
+        assert_eq!((f_d, s_d), (1, 1));
+        let ov_actors = fs::read_to_string(out_dir.join("pack/override/data/Actors.json")).unwrap();
+        assert!(ov_actors.contains("อาซูร์โปรมีเลีย"), "build-pack must respect custom_dictionary: {ov_actors}");
+        assert!(ov_actors.contains('\u{200B}'), "build-pack must wrap long Thai text: {ov_actors}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -113,3 +113,11 @@ When applying a patch, Imugi Hub invokes the verified add-on binary in an isolat
 - **Master Pack mode (`--master <path>` present):** Read `translation_master.json` (plus optional fonts/assets under `--pack-dir`) and stage patched files for the live game build.
 - **Cross-Build Overlay Conversion mode (`--master` omitted):** When a user confirms converting an older pre-built overlay pack (`pack/override/`) onto a newer game build, Imugi Hub passes `--pack-dir <override_dir>` without `--master`. The add-on extracts translations (and fitting assets/fonts) from `--pack-dir`, matches them against `--game-dir`, and stages clean build-matched files under `--out-dir`.
 - Imugi Hub validates every staged file against its extension allowlist (blocking executables, DLLs, symlinks, and traversal paths), creates SHA-256 backups of the originals, commits the staged files atomically, and handles Restore independently.
+
+## 6. Workspace Crate Split (`imugi-core`, `imugi-yooasset`, `imugi-toolkit`)
+
+The reference Rust workspace separates generic localization utilities from engine-specific binary codecs across three crates:
+
+- **`crates/imugi-core` (`imugi-core`):** Shared library providing the `imugi-master-v2` / `azure-imugi-origin-v2` schemas, migration and sanitization (`migrate`), override `.imugi.zip` packaging (`pack_builder`), HTML review export (`review`), TTF pixel-width glyph audit (`glyph_audit`), and offline Thai shaping (`thai_shaper`).
+- **`crates/imugi-yooasset` (`imugi-yooasset`):** Isolated YooAsset 2.3.1 codec library plus a standalone `imugi-yooasset.exe` worker speaking `imugi-addon-v1` (`capabilities`, `probe`, `extract`, `extract-textures`, `build-pack`, `build-patch`). All package names, asset paths, font slots, and metrics come from `driver_config`.
+- **`imugi-toolkit` (`imugi-toolkit`):** General localization CLI (`capabilities`, `probe`, `extract`, `migrate`, `merge`, `sanitize`, `audit`, `export-review`, `build-pack`, `build-patch`) with built-in RPG Maker MV/MZ and Godot CSV/JSON support. Enables `imugi-yooasset` via the default `yooasset` Cargo feature for full backward compatibility, or compiles without YooAsset codecs via `--no-default-features`.

@@ -197,15 +197,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
-name = "imugi-toolkit"
-version = "1.1.0"
+name = "imugi-core"
+version = "1.1.2"
 dependencies = [
  "icu_segmenter",
- "png",
  "serde",
  "serde_json",
  "sha2",
  "ttf-parser",
+]
+
+[[package]]
+name = "imugi-toolkit"
+version = "1.1.2"
+dependencies = [
+ "imugi-core",
+ "imugi-yooasset",
+ "serde_json",
+]
+
+[[package]]
+name = "imugi-yooasset"
+version = "1.1.2"
+dependencies = [
+ "imugi-core",
+ "png",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -1,9 +1,10 @@
-use crate::schema::{OriginEntry, ProbeResult};
 use crate::yooasset_core::{
-    crc32, csv_lang, language_table, mmap_codec, serialized_file, thai_shaper, unity_bundle,
+    crc32, csv_lang, language_table, mmap_codec, serialized_file, unity_bundle,
     vstring_pool::{self, VStringPool},
     yoo_manifest::{BundleManifestUpdate, PackManifestUpdate, YooManifest},
 };
+use imugi_core::schema::{OriginEntry, ProbeResult};
+use imugi_core::thai_shaper;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -111,7 +112,92 @@ impl Default for YooAssetConfig {
     }
 }
 
+pub(crate) fn validate_single_path_segment(field: &str, raw: &str) -> Result<String, String> {
+    let val = raw.trim();
+    if val.is_empty()
+        || val.contains('/')
+        || val.contains('\\')
+        || val.contains(':')
+        || val.contains('\0')
+        || val == "."
+        || val == ".."
+    {
+        return Err(format!("Invalid {field} '{raw}': must be a single path segment"));
+    }
+    let mut comps = Path::new(val).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(val.to_string()),
+        _ => Err(format!("Invalid {field} '{raw}': must be a single path segment")),
+    }
+}
+
+pub(crate) fn validate_safe_rel_path(rel: &str) -> Result<Vec<String>, String> {
+    let val = rel.trim();
+    if val.is_empty()
+        || val.contains('\0')
+        || val.contains(':')
+        || val.starts_with('/')
+        || val.starts_with('\\')
+        || (val.contains('/') && val.contains('\\'))
+        || Path::new(val).is_absolute()
+    {
+        return Err(format!("Blocked unsafe relative path: {rel}"));
+    }
+    let mut segs = Vec::new();
+    for comp in Path::new(val).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| format!("Blocked non-UTF-8 relative path: {rel}"))?;
+                if s.is_empty() || s == "." || s == ".." || s.contains(':') || s.contains('/') || s.contains('\\') {
+                    return Err(format!("Blocked unsafe relative path: {rel}"));
+                }
+                segs.push(s.to_string());
+            }
+            Component::CurDir => {}
+            _ => return Err(format!("Blocked unsafe relative path: {rel}")),
+        }
+    }
+    if segs.is_empty() {
+        return Err(format!("Blocked empty relative path: {rel}"));
+    }
+    Ok(segs)
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 impl YooAssetConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_single_path_segment("vstring_package", &self.vstring_package)?;
+        validate_single_path_segment("table_package", &self.table_package)?;
+        validate_single_path_segment("default_package", &self.default_package)?;
+        validate_single_path_segment("static_package", &self.static_package)?;
+        if let Some(ref data_dir) = self.data_dir_name {
+            validate_single_path_segment("data_dir_name", data_dir)?;
+        }
+        if let Some(ref keys_file) = self.mmap_keys_file {
+            validate_safe_rel_path(keys_file)?;
+        }
+        for slot in &self.font_slots {
+            validate_safe_rel_path(&slot.font_file)?;
+        }
+        Ok(())
+    }
+
     pub fn load_optional(path: Option<&Path>) -> Result<Self, String> {
         let Some(p) = path else {
             return Ok(Self::default());
@@ -120,13 +206,17 @@ impl YooAssetConfig {
             .map_err(|e| format!("Failed to read driver config '{}': {e}", p.display()))?;
         let mut cfg: Self = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .map_err(|e| format!("Invalid driver config '{}': {e}", p.display()))?;
-        if cfg.vstring_package.trim().is_empty() { cfg.vstring_package = def_vstring_pkg(); }
-        if cfg.table_package.trim().is_empty() { cfg.table_package = def_table_pkg(); }
+        cfg.vstring_package = validate_single_path_segment("vstring_package", &cfg.vstring_package)?;
+        cfg.table_package = validate_single_path_segment("table_package", &cfg.table_package)?;
+        cfg.default_package = validate_single_path_segment("default_package", &cfg.default_package)?;
+        cfg.static_package = validate_single_path_segment("static_package", &cfg.static_package)?;
+        if let Some(ref d) = cfg.data_dir_name {
+            cfg.data_dir_name = Some(validate_single_path_segment("data_dir_name", d)?);
+        }
         if cfg.table_asset_path.trim().is_empty() { cfg.table_asset_path = def_table_asset(); }
-        if cfg.default_package.trim().is_empty() { cfg.default_package = def_default_pkg(); }
-        if cfg.static_package.trim().is_empty() { cfg.static_package = def_static_pkg(); }
         if cfg.startup_resources_asset.trim().is_empty() { cfg.startup_resources_asset = def_startup_res(); }
         if cfg.startup_static_asset.trim().is_empty() { cfg.startup_static_asset = def_startup_static(); }
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -204,9 +294,8 @@ pub(crate) fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str
     // 1. Check explicit preferred `*_Data` child folder (driver_config or IMUGI_DATA_DIR_NAME) first.
     let env_pref = std::env::var("IMUGI_DATA_DIR_NAME").ok();
     for pref in preferred_name.into_iter().chain(env_pref.as_deref()) {
-        let trimmed = pref.trim();
-        if !trimmed.is_empty() {
-            let cand = game_dir.join(trimmed);
+        if let Ok(trimmed) = validate_single_path_segment("data_dir_name", pref) {
+            let cand = game_dir.join(&trimmed);
             if is_yoo_data_dir(&cand) {
                 let exe = format!("{}.exe", trimmed.trim_end_matches("_Data"));
                 return Some((cand, exe, PathBuf::from(trimmed)));
@@ -248,9 +337,10 @@ pub(crate) fn locate_unity_data_dir(game_dir: &Path, preferred_name: Option<&str
 }
 
 pub(crate) fn find_manifest(data_dir: &Path, pkg: &str) -> Result<PathBuf, String> {
-    YooManifest::find_latest_update_manifest_path(data_dir, pkg)
-        .or_else(|| YooManifest::find_builtin_manifest_path(data_dir, pkg))
-        .ok_or_else(|| format!("Manifest not found for YooAsset package '{pkg}'"))
+    let valid_pkg = validate_single_path_segment("package", pkg)?;
+    YooManifest::find_latest_update_manifest_path(data_dir, &valid_pkg)
+        .or_else(|| YooManifest::find_builtin_manifest_path(data_dir, &valid_pkg))
+        .ok_or_else(|| format!("Manifest not found for YooAsset package '{valid_pkg}'"))
 }
 
 fn rel_path_slash(base: &Path, full: &Path) -> Result<String, String> {
@@ -261,36 +351,35 @@ fn rel_path_slash(base: &Path, full: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn safe_stage_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let segs = validate_safe_rel_path(rel)?;
     let mut out = root.to_path_buf();
-    for comp in Path::new(&rel.replace('\\', "/")).components() {
-        match comp {
-            Component::Normal(seg) => out.push(seg),
-            Component::CurDir => {}
-            _ => return Err(format!("Blocked unsafe relative path: {rel}")),
+    for seg in segs {
+        out.push(&seg);
+        if let Ok(meta) = fs::symlink_metadata(&out) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Blocked symlink or reparse point in path: {}",
+                    out.display()
+                ));
+            }
         }
     }
     Ok(out)
 }
 
 pub(crate) fn write_staged_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating staged parent {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("imugi_stage_tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("Failed writing staged {}: {e}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("Failed replacing staged {}: {e}", path.display()))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("Failed finalizing staged {}: {e}", path.display())
-    })
+    imugi_core::schema::write_bytes_atomic(path, bytes)
+        .map_err(|e| format!("Failed staging {}: {e}", path.display()))
 }
 
 pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
-    let (data_dir, exe, _) = locate_unity_data_dir(game_dir, None)?;
-    let mf_path = find_manifest(&data_dir, "raw_base_package").ok()?;
+    probe_with_config(game_dir, None)
+}
+
+pub fn probe_with_config(game_dir: &Path, driver_config: Option<&Path>) -> Option<ProbeResult> {
+    let cfg = YooAssetConfig::load_optional(driver_config).ok()?;
+    let (data_dir, exe, _) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())?;
+    let mf_path = find_manifest(&data_dir, &cfg.vstring_package).ok()?;
     let ver = YooManifest::parse_file(&mf_path)
         .map(|m| m.version)
         .unwrap_or_else(|_| "unknown".into());
@@ -495,22 +584,21 @@ fn classify_entry(rules: &[CategoryRule], kind: &str, tables: &[String]) -> Stri
         .unwrap_or(fallback)
 }
 
-pub(crate) fn resolve_explicit_keys_path(cfg: &YooAssetConfig, search_dirs: &[&Path]) -> Option<PathBuf> {
-    let raw = cfg.mmap_keys_file.as_deref()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        return p.is_file().then_some(p);
-    }
+pub(crate) fn resolve_explicit_keys_path(
+    cfg: &YooAssetConfig,
+    search_dirs: &[&Path],
+) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = cfg.mmap_keys_file.as_deref() else {
+        return Ok(None);
+    };
+    let _ = validate_safe_rel_path(raw)?;
     for base in search_dirs {
-        let cand = base.join(&p);
+        let cand = safe_stage_path(base, raw)?;
         if cand.is_file() {
-            return Some(cand);
+            return Ok(Some(cand));
         }
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn load_vstring_pack_path(
@@ -524,7 +612,14 @@ pub(crate) fn load_vstring_pack_path(
         .iter()
         .find(|a| a.path_key == vstring_path_key)
         .ok_or_else(|| format!("VString asset (path_key={vstring_path_key}) not found in {vstring_package}"))?;
-    let v_pack = &mf.packs[mf.bundles[v_asset.bundle_index as usize].pack_id as usize];
+    let v_bundle = usize::try_from(v_asset.bundle_index)
+        .ok()
+        .and_then(|i| mf.bundles.get(i))
+        .ok_or_else(|| format!("Invalid VString bundle_index {} in {vstring_package}", v_asset.bundle_index))?;
+    let v_pack = usize::try_from(v_bundle.pack_id)
+        .ok()
+        .and_then(|i| mf.packs.get(i))
+        .ok_or_else(|| format!("Invalid VString pack_id {} in {vstring_package}", v_bundle.pack_id))?;
     YooManifest::resolve_pack_file_path(data_dir, vstring_package, &v_pack.name, true)
         .ok_or_else(|| format!("Missing VString pack file: {}", v_pack.name))
 }
@@ -544,7 +639,7 @@ pub fn extract_native(
     );
 
     on_prog(0.08, "Loading YooAsset 2.3.1 manifests & MMap v1 key table...");
-    let explicit_keys = resolve_explicit_keys_path(&cfg, &[&data_dir, game_dir]);
+    let explicit_keys = resolve_explicit_keys_path(&cfg, &[&data_dir, game_dir])?;
     mmap_codec::configure_for_game_dir(
         &data_dir,
         explicit_keys.as_deref(),
@@ -585,13 +680,23 @@ pub fn extract_native(
         segs.sort_by_key(|s| s.is_update);
         for seg in segs {
             let raw = fs::read(&seg.pack_path).map_err(|e| e.to_string())?;
-            let slice = &raw[seg.offset..seg.offset + seg.size];
+            let seg_end = seg
+                .offset
+                .checked_add(seg.size)
+                .ok_or_else(|| format!("Segment range overflow in {}", seg.pack_name))?;
+            let slice = raw
+                .get(seg.offset..seg_end)
+                .ok_or_else(|| format!("Segment range out of bounds in {}", seg.pack_name))?;
             let mut ub = unity_bundle::unpack_readonly(slice)?;
             drop(raw);
-            let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+            let node0 = ub
+                .nodes
+                .first_mut()
+                .ok_or_else(|| format!("Empty UnityFS bundle in {}", seg.pack_name))?;
+            let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut node0.data))?;
             drop(ub);
             for st in doc.objects.iter().filter(|o| o.class_id == 114) {
-                for (k, v) in serialized_file::read_static_text_pairs(&st.data) {
+                for (k, v) in serialized_file::read_static_text_pairs(&st.data)? {
                     static_ui.insert(k, v);
                 }
             }
@@ -611,7 +716,7 @@ pub fn extract_native(
             .iter()
             .find(|o| o.class_id == 49 && o.name == cfg.startup_resources_asset)
         {
-            let csv = serialized_file::read_text_asset_script(&obj.data);
+            let csv = serialized_file::read_text_asset_script(&obj.data)?;
             for (k, v) in csv_lang::read_built_in_lang_csv_for(&csv, &source_lang)? {
                 startup
                     .entry(k)
@@ -632,14 +737,18 @@ pub fn extract_native(
                 let raw = fs::read(&static_path).map_err(|e| e.to_string())?;
                 let mut ub = unity_bundle::unpack_readonly(&raw)?;
                 drop(raw);
-                let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                let node0 = ub
+                    .nodes
+                    .first_mut()
+                    .ok_or_else(|| format!("Empty UnityFS bundle in {}", sp.name))?;
+                let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut node0.data))?;
                 drop(ub);
                 if let Some(obj) = doc
                     .objects
                     .iter()
                     .find(|o| o.class_id == 49 && o.name == cfg.startup_static_asset)
                 {
-                    let csv = serialized_file::read_text_asset_script(&obj.data);
+                    let csv = serialized_file::read_text_asset_script(&obj.data)?;
                     for (k, v) in csv_lang::read_built_in_lang_csv_for(&csv, &source_lang)? {
                         let entry = startup.entry(k).or_insert_with(|| (v.clone(), BTreeSet::new()));
                         entry.0 = v;
@@ -875,17 +984,20 @@ fn load_pack_font_map(
         if map.contains_key(&slot.font_file) {
             continue;
         }
-        let rel = slot.font_file.trim().replace('\\', "/");
-        let stripped = rel.strip_prefix("pack/").unwrap_or(&rel);
-        let file_name = Path::new(&rel).file_name().and_then(|n| n.to_str()).unwrap_or(&rel);
+        let segs = validate_safe_rel_path(&slot.font_file)?;
+        let rel_norm = segs.join("/");
+        let stripped = rel_norm.strip_prefix("pack/").unwrap_or(&rel_norm);
+        let file_name = segs.last().map(String::as_str).unwrap_or(&rel_norm);
+        let pack_fonts_rel = format!("pack/fonts/{file_name}");
+        let fonts_rel = format!("fonts/{file_name}");
         let candidates = [
-            pack_dir.join(&rel),
-            pack_dir.join(stripped),
-            pack_dir.join("pack").join("fonts").join(file_name),
-            pack_dir.join("fonts").join(file_name),
-            master_dir.join("fonts").join(file_name),
-            master_dir.join(&rel),
-            master_dir.join(stripped),
+            safe_stage_path(pack_dir, &slot.font_file)?,
+            safe_stage_path(pack_dir, stripped)?,
+            safe_stage_path(pack_dir, &pack_fonts_rel)?,
+            safe_stage_path(pack_dir, &fonts_rel)?,
+            safe_stage_path(master_dir, &fonts_rel)?,
+            safe_stage_path(master_dir, &slot.font_file)?,
+            safe_stage_path(master_dir, stripped)?,
         ];
         if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
             let bytes = fs::read(&found)
@@ -984,16 +1096,18 @@ fn load_overlay_payload_and_fonts(
             let mut seen_static_keys: HashSet<String> = HashSet::new();
             for seg in find_default_package_segments(&cfg.default_package, &ov_data_dir, &ov_def_mf, None, &ov_pool, &target_refs) {
                 if let Ok(raw) = fs::read(&seg.pack_path) {
-                    if seg.offset + seg.size <= raw.len() {
-                        if let Ok(mut ub) = unity_bundle::unpack_readonly(&raw[seg.offset..seg.offset + seg.size]) {
+                    if let Some(seg_slice) = seg.offset.checked_add(seg.size).and_then(|end| raw.get(seg.offset..end)) {
+                        if let Ok(mut ub) = unity_bundle::unpack_readonly(seg_slice) {
                             if let Some(node) = ub.nodes.first_mut() {
                                 if let Ok(doc) = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut node.data)) {
                                     if cfg.is_static_text_asset(&ov_st_path, &seg.asset_path) {
                                         for st in doc.objects.iter().filter(|o| o.class_id == 114) {
-                                            for (k, v) in serialized_file::read_static_text_pairs(&st.data) {
-                                                if !v.trim().is_empty() && seen_static_keys.insert(k.clone()) {
-                                                    payload.static_ui.push((k.clone(), v.clone()));
-                                                    payload.static_ui_flexible.push((k, v));
+                                            if let Ok(pairs) = serialized_file::read_static_text_pairs(&st.data) {
+                                                for (k, v) in pairs {
+                                                    if !v.trim().is_empty() && seen_static_keys.insert(k.clone()) {
+                                                        payload.static_ui.push((k.clone(), v.clone()));
+                                                        payload.static_ui_flexible.push((k, v));
+                                                    }
                                                 }
                                             }
                                         }
@@ -1105,7 +1219,7 @@ pub fn build_patch_with_opts(
 
     on_prog(0.05, &format!("Loading {} translation source & YooAsset 2.3.1 manifests...", lang_code.to_uppercase()));
     let master_dir = master_path.and_then(|p| p.parent()).unwrap_or(pack_dir);
-    let explicit_keys = resolve_explicit_keys_path(&cfg, &[pack_dir, master_dir, &data_dir, game_dir]);
+    let explicit_keys = resolve_explicit_keys_path(&cfg, &[pack_dir, master_dir, &data_dir, game_dir])?;
     mmap_codec::configure_for_game_dir(
         &data_dir,
         explicit_keys.as_deref(),
@@ -1124,7 +1238,7 @@ pub fn build_patch_with_opts(
     let static_mf_path = find_manifest(&data_dir, &cfg.static_package)?;
     let static_mf = YooManifest::parse_file(&static_mf_path)?;
 
-    let texture_recipes = crate::engines::yoo_textures::load_recipes(pack_dir)?;
+    let texture_recipes = crate::yoo_textures::load_recipes(pack_dir)?;
 
     let jp_vstring_path = load_vstring_pack_path(&data_dir, &raw_base_mf, &cfg.vstring_package, cfg.vstring_path_key)?;
     let errs = raw_base_mf.verify_pack_file(&jp_vstring_path)?;
@@ -1225,8 +1339,19 @@ pub fn build_patch_with_opts(
                     }
                     let orig_pack_path = safe_stage_path(&data_dir, rel_pack)?;
                     let raw = fs::read(&orig_pack_path).map_err(|e| e.to_string())?;
-                    let mut ub = unity_bundle::unpack_readonly(&raw[seg.offset..seg.offset + seg.size])?;
-                    let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                    let seg_end = seg
+                        .offset
+                        .checked_add(seg.size)
+                        .ok_or_else(|| format!("Dry-run segment range overflow in {}", seg.pack_name))?;
+                    let seg_slice = raw
+                        .get(seg.offset..seg_end)
+                        .ok_or_else(|| format!("Dry-run segment range out of bounds in {}", seg.pack_name))?;
+                    let mut ub = unity_bundle::unpack_readonly(seg_slice)?;
+                    let node0 = ub
+                        .nodes
+                        .first_mut()
+                        .ok_or_else(|| format!("Empty UnityFS bundle in {}", seg.pack_name))?;
+                    let doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut node0.data))?;
                     for obj in doc.objects.iter().filter(|o| o.class_id == 28) {
                         if let Some(ref want_name) = rec.object_name {
                             if !obj.name.is_empty() && !obj.name.eq_ignore_ascii_case(want_name) {
@@ -1234,7 +1359,7 @@ pub fn build_patch_with_opts(
                             }
                         }
                         let ress = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
-                        let _ = crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress)?;
+                        let _ = crate::yoo_textures::prepare_texture_patch(rec, &obj.data, ress)?;
                         found_tex = true;
                     }
                 }
@@ -1392,13 +1517,21 @@ pub fn build_patch_with_opts(
             .iter_mut()
             .find(|o| o.class_id == 49 && o.name == cfg.startup_resources_asset)
         {
-            let csv = serialized_file::read_text_asset_script(&obj.data);
+            let csv = serialized_file::read_text_asset_script(&obj.data)?;
             let (patched, _, rep) = csv_lang::patch_built_in_lang_csv_for(&csv, &configured_src_lang, &payload.startup)?;
             if rep > 0 {
                 obj.data = serialized_file::build_text_asset(&obj.name, &patched);
-                if let Ok(saved) = res_doc.save(Some(orig_len)) {
-                    save_staged(&rel_res_assets, &saved)?;
-                    total_strings += rep;
+                match res_doc.save(Some(orig_len)) {
+                    Ok(saved) => {
+                        save_staged(&rel_res_assets, &saved)?;
+                        total_strings += rep;
+                    }
+                    Err(e) => {
+                        on_prog(
+                            0.62,
+                            &format!("Warning: skipped staging {rel_res_assets} (fixed-size save failed): {e}"),
+                        );
+                    }
                 }
             }
         }
@@ -1407,8 +1540,12 @@ pub fn build_patch_with_opts(
     {
         let jp_static_orig = fs::read(&jp_static_path).map_err(|e| e.to_string())?;
         let mut static_bundle = unity_bundle::unpack(&jp_static_orig)?;
+        let static_node0 = static_bundle
+            .nodes
+            .first_mut()
+            .ok_or_else(|| format!("Empty UnityFS bundle in {}", static_pack.name))?;
         let mut static_doc =
-            serialized_file::SerializedFileDoc::parse(std::mem::take(&mut static_bundle.nodes[0].data))?;
+            serialized_file::SerializedFileDoc::parse(std::mem::take(&mut static_node0.data))?;
         let mut static_dirty = false;
         if !payload.startup.is_empty() && !cfg.startup_static_asset.is_empty() {
             if let Some(obj) = static_doc
@@ -1416,7 +1553,7 @@ pub fn build_patch_with_opts(
                 .iter_mut()
                 .find(|o| o.class_id == 49 && o.name == cfg.startup_static_asset)
             {
-                let csv = serialized_file::read_text_asset_script(&obj.data);
+                let csv = serialized_file::read_text_asset_script(&obj.data)?;
                 let (patched, _, rep) =
                     csv_lang::patch_built_in_lang_csv_for(&csv, &configured_src_lang, &payload.startup)?;
                 if rep > 0 {
@@ -1431,7 +1568,7 @@ pub fn build_patch_with_opts(
                 let base_slot = f_obj.name.strip_suffix("_origin").unwrap_or(&f_obj.name);
                 if let Some(font_file) = cfg.font_file_for_slot_name(base_slot) {
                     if let Some(bytes) = font_map.get(font_file) {
-                        f_obj.data = serialized_file::replace_font_data(&f_obj.data, bytes);
+                        f_obj.data = serialized_file::replace_font_data(&f_obj.data, bytes)?;
                         static_dirty = true;
                     }
                 }
@@ -1543,9 +1680,20 @@ pub fn build_patch_with_opts(
 
                     for seg in segs {
                         if seg.is_update { has_upd = true; } else { has_builtin = true; }
-                        let orig_seg = orig_pack[seg.offset..seg.offset + seg.size].to_vec();
+                        let seg_end = seg
+                            .offset
+                            .checked_add(seg.size)
+                            .ok_or_else(|| format!("Segment range overflow in {}", seg.pack_name))?;
+                        let orig_seg = orig_pack
+                            .get(seg.offset..seg_end)
+                            .ok_or_else(|| format!("Segment range out of bounds in {}", seg.pack_name))?
+                            .to_vec();
                         let mut ub = unity_bundle::unpack(&orig_seg)?;
-                        let mut cab_doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut ub.nodes[0].data))?;
+                        let node0 = ub
+                            .nodes
+                            .first_mut()
+                            .ok_or_else(|| format!("Empty UnityFS bundle in {}", seg.pack_name))?;
+                        let mut cab_doc = serialized_file::SerializedFileDoc::parse(std::mem::take(&mut node0.data))?;
                         let ap = seg.asset_path.as_str();
                         let mut already_packed: Option<(Vec<u8>, bool)> = None;
                         let mut seg_dirty = false;
@@ -1553,7 +1701,7 @@ pub fn build_patch_with_opts(
                         if let Some(font_file) = cfg_r.font_file_for_asset_path(ap) {
                             if let Some(bytes) = font_map_r.get(font_file) {
                                 if let Some(f) = cab_doc.objects.iter_mut().find(|o| o.class_id == 128) {
-                                    f.data = serialized_file::replace_font_data(&f.data, bytes);
+                                    f.data = serialized_file::replace_font_data(&f.data, bytes)?;
                                     seg_dirty = true;
                                 }
                             }
@@ -1568,7 +1716,7 @@ pub fn build_patch_with_opts(
                         } else if cfg_r.is_static_text_asset(st_path_r, ap) && !payload_r.static_ui.is_empty() {
                             if let Some(st_idx) = cab_doc.objects.iter().position(|o| o.class_id == 114) {
                                 let orig_st_data = cab_doc.objects[st_idx].data.clone();
-                                let orig_pairs = serialized_file::read_static_text_pairs(&orig_st_data);
+                                let orig_pairs = serialized_file::read_static_text_pairs(&orig_st_data)?;
 
                                 // CP-6A Primary Path: 100% FlexibleSlot Thai rendering + semantic in-place manifest patching
                                 let mut full_map: HashMap<String, String> = payload_r.static_ui_en.clone();
@@ -1580,7 +1728,7 @@ pub fn build_patch_with_opts(
                                     }
                                 }
                                 let (patched_st, total_keys, rep) =
-                                    serialized_file::patch_static_text_pairs(&orig_st_data, &full_map);
+                                    serialized_file::patch_static_text_pairs(&orig_st_data, &full_map)?;
                                 cab_doc.objects[st_idx].data = patched_st;
                                 ub.nodes[0].data = cab_doc.save(None)?;
                                 let single_blk = ub.nodes[0].data.len().max(131072);
@@ -1616,7 +1764,7 @@ pub fn build_patch_with_opts(
                                             sub_map.insert(k.clone(), v.clone());
                                         }
                                         let (patched_st, _, rep) =
-                                            serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                            serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map)?;
                                         cab_doc.objects[st_idx].data = patched_st;
                                         ub.nodes[0].data = cab_doc.save(None)?;
                                         let single_blk = ub.nodes[0].data.len().max(131072);
@@ -1659,7 +1807,7 @@ pub fn build_patch_with_opts(
                                     if let Some((th_cnt, rep, packed)) = best_packed {
                                         let mut sub_map: HashMap<String, String> = payload_r.static_ui_en.clone();
                                         for (_, _, k, v) in ranked.iter().take(th_cnt) { sub_map.insert(k.clone(), v.clone()); }
-                                        let (patched_st, _, _) = serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map);
+                                        let (patched_st, _, _) = serialized_file::patch_static_text_pairs(&orig_st_data, &sub_map)?;
                                         cab_doc.objects[st_idx].data = patched_st;
                                         ub.nodes[0].data = cab_doc.save(None)?;
                                         let nr = vec![(0i64, ub.nodes[0].data.len() as i64, ub.nodes[0].flags, ub.nodes[0].name.clone())];
@@ -1682,17 +1830,31 @@ pub fn build_patch_with_opts(
                                     }
                                 }
                                 let ress_slice = ub.nodes.iter().skip(1).find(|n| n.name.ends_with(".resS")).map(|n| n.data.as_slice());
-                                match crate::engines::yoo_textures::prepare_texture_patch(rec, &obj.data, ress_slice)? {
-                                    crate::engines::yoo_textures::TexturePatchTarget::Inline { start, end, bytes } => {
-                                        obj.data[start..end].copy_from_slice(&bytes);
+                                match crate::yoo_textures::prepare_texture_patch(rec, &obj.data, ress_slice)? {
+                                    crate::yoo_textures::TexturePatchTarget::Inline { start, end, bytes } => {
+                                        let dst = obj.data.get_mut(start..end).ok_or_else(|| {
+                                            format!("Inline texture range out of bounds for {}", rec.asset_path)
+                                        })?;
+                                        if dst.len() != bytes.len() {
+                                            return Err(format!("Inline texture size mismatch for {}", rec.asset_path));
+                                        }
+                                        dst.copy_from_slice(&bytes);
+                                        already_packed = None;
                                         seg_dirty = true;
                                     }
-                                    crate::engines::yoo_textures::TexturePatchTarget::Stream { stream_path, offset, bytes } => {
+                                    crate::yoo_textures::TexturePatchTarget::Stream { stream_path, offset, bytes } => {
                                         let want = stream_path.rsplit('/').next().unwrap_or(&stream_path);
                                         let Some(node) = ub.nodes.iter_mut().find(|n| n.name.eq_ignore_ascii_case(want)) else {
                                             return Err(format!("Missing resS node '{want}' for texture {}", rec.asset_path));
                                         };
-                                        node.data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                                        let end = offset.checked_add(bytes.len()).ok_or_else(|| {
+                                            format!("Texture stream range overflow for {}", rec.asset_path)
+                                        })?;
+                                        let dst = node.data.get_mut(offset..end).ok_or_else(|| {
+                                            format!("Texture stream range out of bounds in '{want}' for {}", rec.asset_path)
+                                        })?;
+                                        dst.copy_from_slice(&bytes);
+                                        already_packed = None;
                                         seg_dirty = true;
                                     }
                                 }
@@ -1717,7 +1879,14 @@ pub fn build_patch_with_opts(
                                 flex_replacements.insert(seg.offset, new_seg);
                                 pack_dirty = true;
                             } else {
-                                out_pack[seg.offset..seg.offset + new_seg.len()].copy_from_slice(&new_seg);
+                                let dst_end = seg
+                                    .offset
+                                    .checked_add(new_seg.len())
+                                    .ok_or_else(|| format!("Repacked segment range overflow in {}", seg.pack_name))?;
+                                let dst = out_pack
+                                    .get_mut(seg.offset..dst_end)
+                                    .ok_or_else(|| format!("Repacked segment out of bounds in {}", seg.pack_name))?;
+                                dst.copy_from_slice(&new_seg);
                                 pack_dirty = true;
                             }
                         }
@@ -1734,8 +1903,11 @@ pub fn build_patch_with_opts(
                         });
                     }
 
-                    let build_manifest_update = |mf: &YooManifest, final_pack: &mut Vec<u8>, rebuild_bytes: bool| -> Option<PackManifestUpdate> {
-                        let pack_idx = mf.packs.iter().position(|p| p.name.eq_ignore_ascii_case(&pack_name))? as i32;
+                    let build_manifest_update = |mf: &YooManifest, final_pack: &mut Vec<u8>, rebuild_bytes: bool| -> Result<Option<PackManifestUpdate>, String> {
+                        let Some(pack_idx_u) = mf.packs.iter().position(|p| p.name.eq_ignore_ascii_case(&pack_name)) else {
+                            return Ok(None);
+                        };
+                        let pack_idx = pack_idx_u as i32;
                         let mut pack_bundles: Vec<(usize, i64, i64)> = mf
                             .bundles
                             .iter()
@@ -1749,12 +1921,19 @@ pub fn build_patch_with_opts(
                         let mut bundle_updates = Vec::with_capacity(pack_bundles.len());
                         let mut cur_off = 0i64;
                         for (b_idx, old_off, old_sz) in pack_bundles {
-                            let off_u = old_off as usize;
-                            let sz_u = old_sz as usize;
+                            let off_u = usize::try_from(old_off)
+                                .map_err(|_| format!("Negative bundle offset {old_off} in {pack_name}"))?;
+                            let sz_u = usize::try_from(old_sz)
+                                .map_err(|_| format!("Negative bundle size {old_sz} in {pack_name}"))?;
                             let seg_bytes: &[u8] = if let Some(rep) = flex_replacements.get(&off_u) {
                                 rep.as_slice()
                             } else {
-                                &out_pack[off_u..off_u + sz_u]
+                                let seg_end = off_u
+                                    .checked_add(sz_u)
+                                    .ok_or_else(|| format!("Bundle range overflow in {pack_name}"))?;
+                                out_pack
+                                    .get(off_u..seg_end)
+                                    .ok_or_else(|| format!("Bundle range out of bounds in {pack_name}"))?
                             };
                             let seg_crc = crc32::compute(seg_bytes);
                             let seg_len = seg_bytes.len() as i64;
@@ -1767,20 +1946,22 @@ pub fn build_patch_with_opts(
                                 size: seg_len,
                                 crc: seg_crc,
                             });
-                            cur_off += seg_len;
+                            cur_off = cur_off
+                                .checked_add(seg_len)
+                                .ok_or_else(|| format!("Rebuilt pack offset overflow in {pack_name}"))?;
                         }
                         if rebuild_bytes {
                             *final_pack = rebuilt;
                         }
                         let pack_crc = crc32::compute(final_pack);
-                        Some(PackManifestUpdate {
+                        Ok(Some(PackManifestUpdate {
                             pack_name: pack_name.clone(),
                             size: final_pack.len() as i64,
                             crc: pack_crc,
                             hash0: None,
                             hash1: None,
                             bundles: bundle_updates,
-                        })
+                        }))
                     };
 
                     let mut upd_manifest_update = None;
@@ -1790,12 +1971,12 @@ pub fn build_patch_with_opts(
                     if needs_manifest_patch {
                         let mut built_bytes = false;
                         if has_upd {
-                            upd_manifest_update = build_manifest_update(upd_mf_r, &mut final_pack, true);
+                            upd_manifest_update = build_manifest_update(upd_mf_r, &mut final_pack, true)?;
                             built_bytes = upd_manifest_update.is_some();
                         }
                         if has_builtin {
                             if let Some(b_mf) = bi_mf_r {
-                                builtin_manifest_update = build_manifest_update(b_mf, &mut final_pack, !built_bytes);
+                                builtin_manifest_update = build_manifest_update(b_mf, &mut final_pack, !built_bytes)?;
                             }
                         }
                     }
@@ -1956,11 +2137,11 @@ mod tests {
         let tmp = std::env::temp_dir().join("imugi_tk_yoo_locate_test");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join(".res").join("static_package")).unwrap();
-        fs::create_dir_all(tmp.join("AzurPromiliaJP_Data").join("StreamingAssets").join(".res")).unwrap();
+        fs::create_dir_all(tmp.join("SampleGame_Data").join("StreamingAssets").join(".res")).unwrap();
         let (data_dir, exe, rel) = locate_unity_data_dir(&tmp, None).expect("must locate *_Data child");
-        assert_eq!(data_dir, tmp.join("AzurPromiliaJP_Data"));
-        assert_eq!(exe, "AzurPromiliaJP.exe");
-        assert_eq!(rel, PathBuf::from("AzurPromiliaJP_Data"));
+        assert_eq!(data_dir, tmp.join("SampleGame_Data"));
+        assert_eq!(exe, "SampleGame.exe");
+        assert_eq!(rel, PathBuf::from("SampleGame_Data"));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1993,6 +2174,110 @@ mod tests {
         assert!(gp_val.contains("5\u{00A0}ช\u{0E34}\u{F706}น"), "gameplay FlexibleSlot must insert NBSP before ชิ้น: {gp_val:?}");
         assert!(gp_val.contains("มาก\u{00A0}ๆ"), "gameplay FlexibleSlot must insert NBSP before ๆ: {gp_val:?}");
         assert!(!gp_val.contains("อาซูร์\u{200B}โปรมีเลีย"), "custom_dictionary term must not be split: {gp_val:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_in_driver_config_and_helpers() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_c1_sec_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("driver_config.json");
+
+        let bad_paths = [
+            r"..\escape",
+            r"C:\Windows\foo",
+            r"/\host\share",
+        ];
+
+        for bad in bad_paths {
+            let escaped = serde_json::to_string(bad).unwrap();
+            let cases = [
+                format!(r#"{{"data_dir_name": {escaped}}}"#),
+                format!(r#"{{"vstring_package": {escaped}}}"#),
+                format!(r#"{{"table_package": {escaped}}}"#),
+                format!(r#"{{"default_package": {escaped}}}"#),
+                format!(r#"{{"static_package": {escaped}}}"#),
+                format!(r#"{{"mmap_keys_file": {escaped}}}"#),
+                format!(r#"{{"font_slots": [{{"slot_name":"a00","font_file":{escaped}}}]}}"#),
+            ];
+            for (idx, body) in cases.iter().enumerate() {
+                fs::write(&cfg_path, body).unwrap();
+                let res = YooAssetConfig::load_optional(Some(&cfg_path));
+                assert!(
+                    res.is_err(),
+                    "Case #{idx} with '{bad}' must be rejected by YooAssetConfig::load_optional"
+                );
+            }
+
+            assert!(
+                safe_stage_path(&tmp, bad).is_err(),
+                "safe_stage_path must reject '{bad}'"
+            );
+            let mut cfg_keys = YooAssetConfig::default();
+            cfg_keys.mmap_keys_file = Some(bad.to_string());
+            assert!(
+                resolve_explicit_keys_path(&cfg_keys, &[&tmp]).is_err(),
+                "resolve_explicit_keys_path must reject '{bad}'"
+            );
+            let mut cfg_font = YooAssetConfig::default();
+            cfg_font.font_slots.push(FontSlotRule {
+                slot_name: "a00".into(),
+                font_file: bad.to_string(),
+                default_asset_paths: Vec::new(),
+            });
+            assert!(
+                load_pack_font_map(&cfg_font, &tmp, &tmp.join("translation_master.json")).is_err(),
+                "load_pack_font_map must reject '{bad}'"
+            );
+        }
+
+        // Empty package name in driver_config must also be rejected.
+        fs::write(&cfg_path, r#"{"static_package": ""}"#).unwrap();
+        assert!(YooAssetConfig::load_optional(Some(&cfg_path)).is_err());
+
+        // Safe relative paths succeed.
+        fs::write(
+            &cfg_path,
+            r#"{
+                "data_dir_name": "Game_Data",
+                "vstring_package": "raw_base_package",
+                "table_package": "raw_streaming_package",
+                "default_package": "default_package",
+                "static_package": "static_package",
+                "mmap_keys_file": "keys/mmap.json",
+                "font_slots": [{"slot_name": "a00", "font_file": "pack/fonts/a00.ttf"}]
+            }"#,
+        )
+        .unwrap();
+        let valid = YooAssetConfig::load_optional(Some(&cfg_path)).unwrap();
+        assert_eq!(valid.data_dir_name.as_deref(), Some("Game_Data"));
+        assert!(safe_stage_path(&tmp, "pack/fonts/a00.ttf").is_ok());
+
+        // Verify Windows directory junction (reparse point) is rejected by safe_stage_path.
+        #[cfg(windows)]
+        {
+            let target_dir = tmp.join("real_target");
+            let junction_dir = tmp.join("link_dir");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(target_dir.join("secret.bin"), b"x").unwrap();
+            let status = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction_dir)
+                .arg(&target_dir)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(
+                    safe_stage_path(&tmp, "link_dir/secret.bin").is_err(),
+                    "safe_stage_path must reject Windows reparse point / junction"
+                );
+                let _ = fs::remove_dir(&junction_dir);
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -6,7 +6,6 @@ pub mod lz4_optimal;
 pub mod mmap_codec;
 pub mod serialized_file;
 pub mod texture2d;
-pub mod thai_shaper;
 pub mod unity_bundle;
 pub mod vstring_pool;
 pub mod yoo_manifest;
@@ -30,7 +29,7 @@ mod tests {
 
     #[test]
     fn lz4_hc_and_optimal_roundtrip() {
-        let sample = b"Azur Promilia Thai Localization Patcher 0123456789 ".repeat(40);
+        let sample = b"YooAsset Localization Patcher Codec Roundtrip 0123456789 ".repeat(40);
         let c_hc = lz4_codec::compress_block_hc(&sample);
         let c_opt = lz4_codec::compress_block_optimal(&sample);
         assert!(c_opt.len() <= c_hc.len());
