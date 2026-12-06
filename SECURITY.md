@@ -6,10 +6,10 @@
 
 | Component | Supported | Notes |
 | :--- | :--- | :--- |
-| `imugi-toolkit` (`v1.1.2+`) | Yes | Multi-engine localization and staged patcher CLI |
+| `imugi-toolkit` (`v1.1.2+`, Hub `v1.2.0+`) | Yes | Multi-engine localization and staged patcher CLI |
 | `crates/imugi-core` | Yes | Shared schemas, QA sanitization, pack builder, review, Thai shaper |
 | `crates/imugi-yooasset` | Yes | Isolated YooAsset 2.3.1 codecs and CLI worker |
-| `addons_catalog.json` | Yes | Add-on catalog with `bundle_sha256` and `exe_sha256` digests |
+| `addons_catalog.json` | Yes | Add-on catalog with `bundle_sha256`, `exe_sha256`, and `bundle_sig_url` |
 
 ## Security Model
 
@@ -20,7 +20,7 @@
 
 ## Scope & Trust Boundaries
 
-- Imugi Hub verifies add-on bundles via `bundle_sha256` and `exe_sha256` (plus Ed25519 `.sig` when `bundle_sig_url` is set) and runs executed workers under local user privileges inside a Win32 Job Object. Only install add-ons from maintainers you trust.
+- Imugi Hub `v1.2.0+` verifies add-on bundles via `bundle_sha256` and `exe_sha256` plus mandatory Ed25519 `.sig` (`bundle_sig_url`) for official add-ons, and executes workers inside a `Windows AppContainer` zero-network sandbox with scoped DACLs and a pre-resume Win32 Job Object. Only install add-ons from maintainers you trust.
 - Tools operate locally on user-owned installations with zero DLL/HybridCLR injection, zero kernel drivers, and zero Registry edits.
 
 ## Reporting a Vulnerability
