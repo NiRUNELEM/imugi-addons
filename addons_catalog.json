@@ -21,6 +21,7 @@
                        "exe_sha256":  "2c9bdac3d414abfcc2cf418daaef099cb67cca753bb7f4206ea63220c4f3e27b",
                        "bundle_url":  "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v1.1.2/imugi-toolkit-v1.1.2.imugi-addon.zip",
                        "bundle_sha256":  "1358c7fce9a6a7983ad3044c069db6ed43caf30c7b1fc6d58ee0be857fe3d450",
+                       "bundle_sig_url":  "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v1.1.2/imugi-toolkit-v1.1.2.imugi-addon.zip.sig",
                        "actions":  [
                                        {
                                            "id":  "probe",
