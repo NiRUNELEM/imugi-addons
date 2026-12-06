@@ -4,7 +4,7 @@
 
 Add-on catalog and source packages for [Imugi Hub](https://github.com/NiRUNELEM/imugi-hub).
 
-> **Note:** Imugi Toolkit is under active development; CLI flags and internal schemas may evolve between minor releases.
+> **Note:** Imugi Toolkit continues to evolve alongside Imugi Hub. CLI flags and internal schemas may be refined between minor releases while staying compatible with the `imugi-addon-v1` sandbox contract.
 
 ## Included Add-ons
 
