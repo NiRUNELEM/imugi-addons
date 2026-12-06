@@ -1,6 +1,21 @@
 use super::vstring_pool::VStringPool;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+fn is_single_normal_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains(':')
+        || seg.contains('\0')
+        || seg == "."
+        || seg == ".."
+    {
+        return false;
+    }
+    let mut comps = Path::new(seg).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
 
 const MAGIC: u32 = 0x0059_4F4F; // "OOY\0"
 const BASE38_ALPHA: &[u8] = b" 0123456789abcdefghijklmnopqrstuvwxyz.";
@@ -102,21 +117,27 @@ impl<'a> Cursor<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_u16(&mut self) -> Result<u16, String> {
+        let end = self.pos.checked_add(2).ok_or_else(|| "Manifest offset overflow".to_string())?;
         let s = self
             .data
-            .get(self.pos..self.pos + 2)
+            .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u16".to_string())?;
-        self.pos += 2;
+        self.pos = end;
         Ok(u16::from_le_bytes(s.try_into().unwrap()))
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
+        let end = self.pos.checked_add(4).ok_or_else(|| "Manifest offset overflow".to_string())?;
         let s = self
             .data
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u32".to_string())?;
-        self.pos += 4;
+        self.pos = end;
         Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
 
@@ -124,12 +145,31 @@ impl<'a> Cursor<'a> {
         Ok(self.read_u32()? as i32)
     }
 
+    fn read_count(&mut self, label: &str, item_size: usize) -> Result<usize, String> {
+        let raw_cnt = self.read_i32()?;
+        if raw_cnt < 0 {
+            return Err(format!("Negative {label} count in YooAsset manifest: {raw_cnt}"));
+        }
+        let cnt = raw_cnt as usize;
+        let needed = cnt
+            .checked_mul(item_size)
+            .ok_or_else(|| format!("{label} count overflow in YooAsset manifest: {cnt}"))?;
+        if needed > self.remaining() {
+            return Err(format!(
+                "{label} count {cnt} exceeds remaining manifest bytes ({})",
+                self.remaining()
+            ));
+        }
+        Ok(cnt)
+    }
+
     fn read_u64(&mut self) -> Result<u64, String> {
+        let end = self.pos.checked_add(8).ok_or_else(|| "Manifest offset overflow".to_string())?;
         let s = self
             .data
-            .get(self.pos..self.pos + 8)
+            .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u64".to_string())?;
-        self.pos += 8;
+        self.pos = end;
         Ok(u64::from_le_bytes(s.try_into().unwrap()))
     }
 
@@ -139,19 +179,21 @@ impl<'a> Cursor<'a> {
 
     fn read_str(&mut self) -> Result<String, String> {
         let len = self.read_u16()? as usize;
+        let end = self.pos.checked_add(len).ok_or_else(|| "Manifest string offset overflow".to_string())?;
         let s = self
             .data
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading string".to_string())?;
-        self.pos += len;
+        self.pos = end;
         String::from_utf8(s.to_vec()).map_err(|e| format!("Invalid UTF-8 in manifest: {e}"))
     }
 
     fn skip(&mut self, n: usize) -> Result<(), String> {
-        if self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n).ok_or_else(|| "Manifest skip overflow".to_string())?;
+        if end > self.data.len() {
             return Err("Unexpected EOF skipping bytes".to_string());
         }
-        self.pos += n;
+        self.pos = end;
         Ok(())
     }
 }
@@ -177,7 +219,7 @@ impl YooManifest {
         let version = c.read_str()?;
         let note = c.read_str()?;
 
-        let asset_count = c.read_i32()? as usize;
+        let asset_count = c.read_count("asset", 24)?;
         let mut assets = Vec::with_capacity(asset_count);
         for _ in 0..asset_count {
             assets.push(YooAssetEntry {
@@ -190,10 +232,10 @@ impl YooManifest {
             });
         }
 
-        let dep_count = c.read_i32()? as usize;
+        let dep_count = c.read_count("dependency", 4)?;
         c.skip(dep_count * 4)?;
 
-        let bundle_count = c.read_i32()? as usize;
+        let bundle_count = c.read_count("bundle", 56)?;
         let bundles_offset = c.pos;
         let mut bundles = Vec::with_capacity(bundle_count);
         for _ in 0..bundle_count {
@@ -229,13 +271,13 @@ impl YooManifest {
             });
         }
 
-        let ref_pool_count = c.read_i32()? as usize;
+        let ref_pool_count = c.read_count("ref_pool", 4)?;
         c.skip(ref_pool_count * 4)?;
 
-        let hash_count = c.read_i32()? as usize;
+        let hash_count = c.read_count("hash", 16)?;
         c.skip(hash_count * 16)?;
 
-        let pack_count = c.read_i32()? as usize;
+        let pack_count = c.read_count("pack", 48)?;
         let packs_offset = c.pos;
         let mut packs = Vec::with_capacity(pack_count);
         for _ in 0..pack_count {
@@ -301,8 +343,14 @@ impl YooManifest {
             else {
                 continue;
             };
-            let p_off = mf.packs_offset + pack_idx * PACK_STRIDE;
-            if p_off + PACK_STRIDE > out.len() {
+            let p_off = pack_idx
+                .checked_mul(PACK_STRIDE)
+                .and_then(|v| mf.packs_offset.checked_add(v))
+                .ok_or_else(|| format!("Pack entry offset overflow for {}", upd.pack_name))?;
+            let p_end = p_off
+                .checked_add(PACK_STRIDE)
+                .ok_or_else(|| format!("Pack entry end overflow for {}", upd.pack_name))?;
+            if p_end > out.len() {
                 return Err(format!("Pack entry offset out of bounds for {}", upd.pack_name));
             }
             if let Some(h0) = upd.hash0 {
@@ -315,17 +363,25 @@ impl YooManifest {
             out[p_off + 44..p_off + 48].copy_from_slice(&upd.crc.to_le_bytes());
 
             for bu in &upd.bundles {
-                if bu.bundle_index >= mf.bundles.len() {
-                    return Err(format!("Bundle index {} out of bounds", bu.bundle_index));
-                }
-                if mf.bundles[bu.bundle_index].pack_id as usize != pack_idx {
+                let bundle = mf
+                    .bundles
+                    .get(bu.bundle_index)
+                    .ok_or_else(|| format!("Bundle index {} out of bounds", bu.bundle_index))?;
+                if usize::try_from(bundle.pack_id).ok() != Some(pack_idx) {
                     return Err(format!(
                         "Bundle {} does not belong to pack {} (pack_id={})",
-                        bu.bundle_index, upd.pack_name, mf.bundles[bu.bundle_index].pack_id
+                        bu.bundle_index, upd.pack_name, bundle.pack_id
                     ));
                 }
-                let b_off = mf.bundles_offset + bu.bundle_index * BUNDLE_STRIDE;
-                if b_off + BUNDLE_STRIDE > out.len() {
+                let b_off = bu
+                    .bundle_index
+                    .checked_mul(BUNDLE_STRIDE)
+                    .and_then(|v| mf.bundles_offset.checked_add(v))
+                    .ok_or_else(|| format!("Bundle entry offset overflow for {}", bu.bundle_index))?;
+                let b_end = b_off
+                    .checked_add(BUNDLE_STRIDE)
+                    .ok_or_else(|| format!("Bundle entry end overflow for {}", bu.bundle_index))?;
+                if b_end > out.len() {
                     return Err(format!("Bundle entry offset out of bounds for {}", bu.bundle_index));
                 }
                 out[b_off..b_off + 8].copy_from_slice(&bu.size.to_le_bytes());
@@ -348,8 +404,8 @@ impl YooManifest {
         for a in &self.assets {
             if let Some(path) = pool.get_string(a.path_key) {
                 if path.eq_ignore_ascii_case(exact_path) {
-                    let b = &self.bundles[a.bundle_index as usize];
-                    let p = &self.packs[b.pack_id as usize];
+                    let b = usize::try_from(a.bundle_index).ok().and_then(|i| self.bundles.get(i))?;
+                    let p = usize::try_from(b.pack_id).ok().and_then(|i| self.packs.get(i))?;
                     return Some((b, p));
                 }
             }
@@ -366,9 +422,11 @@ impl YooManifest {
         for a in &self.assets {
             if let Some(path) = pool.get_string(a.path_key) {
                 if let Some(&matched) = target_paths.iter().find(|t| path.eq_ignore_ascii_case(t)) {
-                    let b = &self.bundles[a.bundle_index as usize];
-                    let p = &self.packs[b.pack_id as usize];
-                    results.push((matched.to_string(), b, p));
+                    if let Some(b) = usize::try_from(a.bundle_index).ok().and_then(|i| self.bundles.get(i)) {
+                        if let Some(p) = usize::try_from(b.pack_id).ok().and_then(|i| self.packs.get(i)) {
+                            results.push((matched.to_string(), b, p));
+                        }
+                    }
                 }
             }
         }
@@ -380,14 +438,15 @@ impl YooManifest {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("Invalid pack path: {}", pack_path.display()))?;
-        let Some(pack) = self.packs.iter().find(|p| p.name.eq_ignore_ascii_case(file_name)) else {
-            return Ok(vec![format!("Pack {file_name} not found in manifest")]);
-        };
-        let pack_idx = self
+        let Some((pack_idx_u, pack)) = self
             .packs
             .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(file_name))
-            .unwrap() as i32;
+            .enumerate()
+            .find(|(_, p)| p.name.eq_ignore_ascii_case(file_name))
+        else {
+            return Ok(vec![format!("Pack {file_name} not found in manifest")]);
+        };
+        let pack_idx = pack_idx_u as i32;
 
         let mut errs = Vec::new();
         let actual_size = pack_path
@@ -425,7 +484,13 @@ impl YooManifest {
                         seg_reader.insert((std::io::BufReader::with_capacity(512 * 1024, f), vec![0u8; 512 * 1024]))
                     }
                 };
-                if b.offset < 0 || b.size < 0 || (b.offset as u64).saturating_add(b.size as u64) > actual_size as u64 {
+                if actual_size < 0
+                    || b.offset < 0
+                    || b.size < 0
+                    || (b.offset as u64)
+                        .checked_add(b.size as u64)
+                        .is_none_or(|end| end > actual_size as u64)
+                {
                     return Err(format!("Segment out of bounds in {file_name}"));
                 }
                 reader.seek(SeekFrom::Start(b.offset as u64)).map_err(|e| format!("Seek error: {e}"))?;
@@ -451,11 +516,17 @@ impl YooManifest {
     }
 
     pub fn find_latest_update_manifest_path(data_dir: &Path, package_name: &str) -> Option<PathBuf> {
+        if !is_single_normal_segment(package_name) {
+            return None;
+        }
         let dir = data_dir.join(".res").join(package_name).join("ManifestFiles");
         find_highest_version_manifest(&dir, package_name)
     }
 
     pub fn find_builtin_manifest_path(data_dir: &Path, package_name: &str) -> Option<PathBuf> {
+        if !is_single_normal_segment(package_name) {
+            return None;
+        }
         let dir = data_dir
             .join("StreamingAssets")
             .join(".res")
@@ -469,6 +540,9 @@ impl YooManifest {
         pack_file_name: &str,
         prefer_update: bool,
     ) -> Option<PathBuf> {
+        if !is_single_normal_segment(package_name) || !is_single_normal_segment(pack_file_name) {
+            return None;
+        }
         let update_path = data_dir
             .join(".res")
             .join(package_name)
@@ -677,5 +751,61 @@ mod tests {
         assert_eq!(mf_after.bundles[0].crc, 0xCAFE_BABE);
         assert_eq!(mf_after.bundles[1].offset, 160);
         assert_eq!(mf_after.bundles[1].size, 100);
+    }
+
+    #[test]
+    fn parse_rejects_truncated_negative_and_oob_manifest_buffers_without_panic() {
+        fn header_prefix() -> Vec<u8> {
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&MAGIC.to_le_bytes());
+            push_str(&mut raw, "2.3.1");
+            raw.extend_from_slice(&[0u8; 11]);
+            push_str(&mut raw, "Builtin");
+            push_str(&mut raw, "default_package");
+            push_str(&mut raw, "1");
+            push_str(&mut raw, "");
+            raw
+        }
+
+        // Empty and truncated headers
+        assert!(YooManifest::parse(&[]).is_err());
+        assert!(YooManifest::parse(&MAGIC.to_le_bytes()).is_err());
+
+        // Negative asset_count (-1 would cast to huge usize without guard)
+        let mut neg_assets = header_prefix();
+        neg_assets.extend_from_slice(&(-1i32).to_le_bytes());
+        assert!(YooManifest::parse(&neg_assets).is_err());
+
+        // Huge asset_count exceeding buffer (prevents OOM Vec::with_capacity)
+        let mut huge_assets = header_prefix();
+        huge_assets.extend_from_slice(&i32::MAX.to_le_bytes());
+        assert!(YooManifest::parse(&huge_assets).is_err());
+
+        // Negative bundle_count
+        let mut neg_bundles = header_prefix();
+        neg_bundles.extend_from_slice(&0i32.to_le_bytes()); // assets
+        neg_bundles.extend_from_slice(&0i32.to_le_bytes()); // deps
+        neg_bundles.extend_from_slice(&(-5i32).to_le_bytes()); // bundles
+        assert!(YooManifest::parse(&neg_bundles).is_err());
+
+        // Huge pack_count exceeding buffer
+        let mut huge_packs = header_prefix();
+        huge_packs.extend_from_slice(&0i32.to_le_bytes()); // assets
+        huge_packs.extend_from_slice(&0i32.to_le_bytes()); // deps
+        huge_packs.extend_from_slice(&0i32.to_le_bytes()); // bundles
+        huge_packs.extend_from_slice(&0i32.to_le_bytes()); // ref_pool
+        huge_packs.extend_from_slice(&0i32.to_le_bytes()); // hashes
+        huge_packs.extend_from_slice(&1_000_000i32.to_le_bytes()); // packs
+        assert!(YooManifest::parse(&huge_packs).is_err());
+
+        // Unsafe package/pack names rejected by path helpers
+        let dummy_dir = Path::new("dummy_data");
+        assert!(YooManifest::find_latest_update_manifest_path(dummy_dir, r"..\escape").is_none());
+        assert!(YooManifest::find_builtin_manifest_path(dummy_dir, r"C:\Windows\foo").is_none());
+        assert!(YooManifest::resolve_pack_file_path(dummy_dir, "pkg", r"..\evil.r", true).is_none());
     }
 }

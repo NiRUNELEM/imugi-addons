@@ -57,42 +57,55 @@ pub fn decrypt_unitycn_lz4_block(
     let mut offset = 0usize;
     let mut bi = block_index;
 
-    let dec_byte = |buf: &mut [u8], pos: usize, idx: &mut usize| -> u8 {
+    let dec_byte = |buf: &mut [u8], pos: usize, idx: &mut usize| -> Result<u8, String> {
+        let slot = buf
+            .get_mut(pos)
+            .ok_or_else(|| "Truncated UnityCN LZ4 block".to_string())?;
         let b = get_shift(*idx);
-        let c = buf[pos] as i32;
+        let c = *slot as i32;
         let hi = (((c >> 4) - b) & 15) << 4;
         let lo = ((c & 15) - b) & 15;
         let v = (hi | lo) as u8;
-        buf[pos] = v;
+        *slot = v;
         *idx += 1;
-        v
+        Ok(v)
     };
 
     while offset < plain.len() {
         let mut idx = bi;
-        let token = dec_byte(&mut plain, offset, &mut idx);
+        let token = dec_byte(&mut plain, offset, &mut idx)?;
         let mut pos = offset + 1;
         let mut high = (token >> 4) as usize;
         let low = token & 15;
         if high == 15 {
             loop {
-                let v = dec_byte(&mut plain, pos, &mut idx);
-                pos += 1;
-                high += v as usize;
+                let v = dec_byte(&mut plain, pos, &mut idx)?;
+                pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| "UnityCN LZ4 offset overflow".to_string())?;
+                high = high
+                    .checked_add(v as usize)
+                    .ok_or_else(|| "UnityCN LZ4 literal length overflow".to_string())?;
                 if v != 255 {
                     break;
                 }
             }
         }
-        pos += high;
+        pos = pos
+            .checked_add(high)
+            .ok_or_else(|| "UnityCN LZ4 literal skip overflow".to_string())?;
         if pos < plain.len() {
-            dec_byte(&mut plain, pos, &mut idx);
-            dec_byte(&mut plain, pos + 1, &mut idx);
-            pos += 2;
+            dec_byte(&mut plain, pos, &mut idx)?;
+            dec_byte(&mut plain, pos + 1, &mut idx)?;
+            pos = pos
+                .checked_add(2)
+                .ok_or_else(|| "UnityCN LZ4 match offset overflow".to_string())?;
             if low == 15 {
                 loop {
-                    let v = dec_byte(&mut plain, pos, &mut idx);
-                    pos += 1;
+                    let v = dec_byte(&mut plain, pos, &mut idx)?;
+                    pos = pos
+                        .checked_add(1)
+                        .ok_or_else(|| "UnityCN LZ4 match length overflow".to_string())?;
                     if v != 255 {
                         break;
                     }
@@ -161,18 +174,51 @@ pub fn encrypt_unitycn_lz4_block(plain_lz4: &[u8], block_index: usize) -> Vec<u8
 }
 
 #[inline]
-fn read_u32_be(buf: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes(buf[off..off + 4].try_into().unwrap())
+fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, String> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| "UnityFS u32 offset overflow".to_string())?;
+    let s = buf
+        .get(off..end)
+        .ok_or_else(|| "Unexpected EOF reading UnityFS u32".to_string())?;
+    Ok(u32::from_be_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_i64_be(buf: &[u8], off: usize) -> i64 {
-    i64::from_be_bytes(buf[off..off + 8].try_into().unwrap())
+fn read_i64_be(buf: &[u8], off: usize) -> Result<i64, String> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| "UnityFS i64 offset overflow".to_string())?;
+    let s = buf
+        .get(off..end)
+        .ok_or_else(|| "Unexpected EOF reading UnityFS i64".to_string())?;
+    Ok(i64::from_be_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_u16_be(buf: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes(buf[off..off + 2].try_into().unwrap())
+fn read_u16_be(buf: &[u8], off: usize) -> Result<u16, String> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| "UnityFS u16 offset overflow".to_string())?;
+    let s = buf
+        .get(off..end)
+        .ok_or_else(|| "Unexpected EOF reading UnityFS u16".to_string())?;
+    Ok(u16::from_be_bytes(s.try_into().unwrap()))
+}
+
+fn read_cstr(buf: &[u8], p: &mut usize) -> Result<String, String> {
+    let rest = buf
+        .get(*p..)
+        .ok_or_else(|| "Unexpected EOF reading UnityFS string".to_string())?;
+    let rel_nul = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| "Unterminated string in UnityFS header".to_string())?;
+    let s = String::from_utf8_lossy(&rest[..rel_nul]).into_owned();
+    *p = p
+        .checked_add(rel_nul + 1)
+        .ok_or_else(|| "UnityFS string offset overflow".to_string())?;
+    Ok(s)
 }
 
 pub fn unpack(raw: &[u8]) -> Result<UnityBundleData, String> {
@@ -185,71 +231,128 @@ pub fn unpack_readonly(raw: &[u8]) -> Result<UnityBundleData, String> {
 }
 
 fn unpack_inner(raw: &[u8], keep_orig_blocks: bool) -> Result<UnityBundleData, String> {
+    const MAX_INFO_UNCOMP: usize = 64 * 1024 * 1024;
+    const MAX_BUNDLE_UNCOMP: usize = 1024 * 1024 * 1024;
+
     if raw.len() < 48 || &raw[..8] != UNITY_FS_MAGIC {
         return Err("Segment is not a valid UnityFS bundle".to_string());
     }
 
-    let mut p = 8usize;
-    p += 4; // format version
-    while raw[p] != 0 {
-        p += 1;
-    }
-    p += 1; // unityVersion
-    while raw[p] != 0 {
-        p += 1;
-    }
-    p += 1; // unityRevision
+    let mut p = 12usize; // magic(8) + format version(4)
+    let _ = read_cstr(raw, &mut p)?; // unityVersion
+    let _ = read_cstr(raw, &mut p)?; // unityRevision
 
     let header_size_pos = p;
-    let file_size = read_i64_be(raw, p) as usize;
-    p += 8;
-    let comp_info_size = read_u32_be(raw, p) as usize;
-    p += 4;
-    let uncomp_info_size = read_u32_be(raw, p) as usize;
-    p += 4;
-    let flags = read_u32_be(raw, p);
-    p += 4;
+    let file_size_i64 = read_i64_be(raw, p)?;
+    let file_size = usize::try_from(file_size_i64)
+        .map_err(|_| format!("Invalid UnityFS file size: {file_size_i64}"))?;
+    let comp_info_size = read_u32_be(raw, p.checked_add(8).ok_or_else(|| "Header offset overflow".to_string())?)? as usize;
+    let uncomp_info_size = read_u32_be(raw, p.checked_add(12).ok_or_else(|| "Header offset overflow".to_string())?)? as usize;
+    let flags = read_u32_be(raw, p.checked_add(16).ok_or_else(|| "Header offset overflow".to_string())?)?;
+    p = p.checked_add(20).ok_or_else(|| "Header offset overflow".to_string())?;
     let head_end = p;
 
     let mut enc_header = Vec::new();
     if (flags & 0x400) != 0 {
-        enc_header = raw[p..p + 70].to_vec();
+        let enc_end = p.checked_add(70).ok_or_else(|| "UnityCN header offset overflow".to_string())?;
+        let enc_slice = raw
+            .get(p..enc_end)
+            .ok_or_else(|| "Truncated UnityCN encryption header".to_string())?;
+        enc_header = enc_slice.to_vec();
         let hex: String = enc_header.iter().map(|b| format!("{b:02x}")).collect();
         if hex != EXPECTED_ENC_HEADER_HEX {
             return Err("UnityCN encryption header mismatch".to_string());
         }
-        p += 70;
+        p = enc_end;
     }
 
-    p = (p + 15) & !15;
+    p = p.checked_add(15).ok_or_else(|| "Header align overflow".to_string())? & !15;
     let info_start = if (flags & 0x80) != 0 {
-        file_size - comp_info_size
+        file_size
+            .checked_sub(comp_info_size)
+            .ok_or_else(|| "UnityFS blocksInfo offset underflow".to_string())?
     } else {
         p
     };
-    let comp_info = &raw[info_start..info_start + comp_info_size];
+    let info_end = info_start
+        .checked_add(comp_info_size)
+        .ok_or_else(|| "UnityFS blocksInfo range overflow".to_string())?;
+    let comp_info = raw
+        .get(info_start..info_end)
+        .ok_or_else(|| "UnityFS blocksInfo out of bounds".to_string())?;
     let info = match flags & 0x3F {
         0 => comp_info.to_vec(),
-        2 | 3 => lz4_codec::decompress_block(comp_info, uncomp_info_size)?,
+        2 | 3 => {
+            let max_info = comp_info.len().saturating_mul(256).saturating_add(65536).min(MAX_INFO_UNCOMP);
+            if uncomp_info_size > max_info {
+                return Err(format!("UnityFS blocksInfo uncompressed size {uncomp_info_size} exceeds limit"));
+            }
+            lz4_codec::decompress_block(comp_info, uncomp_info_size)?
+        }
         other => return Err(format!("Unsupported UnityFS blocksInfo compression: {other}")),
     };
 
     let mut data_hash = [0u8; 16];
-    data_hash.copy_from_slice(&info[..16]);
-    let block_count = read_u32_be(&info, 16) as usize;
+    let hash_slice = info
+        .get(..16)
+        .ok_or_else(|| "Truncated UnityFS blocksInfo header".to_string())?;
+    data_hash.copy_from_slice(hash_slice);
+    let block_count_i32 = read_u32_be(&info, 16)? as i32;
+    if block_count_i32 < 0 {
+        return Err(format!("Negative UnityFS block count: {block_count_i32}"));
+    }
+    let block_count = block_count_i32 as usize;
+    let blocks_end = block_count
+        .checked_mul(10)
+        .and_then(|n| n.checked_add(20))
+        .ok_or_else(|| "UnityFS block table size overflow".to_string())?;
+    if blocks_end > info.len() {
+        return Err("UnityFS block table truncated".to_string());
+    }
 
     let mut data_pos = if (flags & 0x80) != 0 {
         p
     } else {
-        p + comp_info_size
+        p.checked_add(comp_info_size)
+            .ok_or_else(|| "UnityFS data offset overflow".to_string())?
     };
     if (flags & 0x200) != 0 {
-        data_pos = (data_pos + 15) & !15;
+        data_pos = data_pos
+            .checked_add(15)
+            .ok_or_else(|| "UnityFS data align overflow".to_string())?
+            & !15;
     }
 
     let mut total_uncomp = 0usize;
+    let mut total_comp = 0usize;
     for i in 0..block_count {
-        total_uncomp += read_u32_be(&info, 20 + i * 10) as usize;
+        let base = 20 + i * 10;
+        let u = read_u32_be(&info, base)? as usize;
+        let c = read_u32_be(&info, base + 4)? as usize;
+        let bf = read_u16_be(&info, base + 8)?;
+        if (bf & 0x3F) == 0 && c != u {
+            return Err(format!("UnityFS uncompressed block {i} size mismatch: {c} != {u}"));
+        }
+        if u > 0 && c == 0 {
+            return Err(format!("UnityFS block {i} has zero compressed size for {u} uncompressed bytes"));
+        }
+        total_uncomp = total_uncomp
+            .checked_add(u)
+            .ok_or_else(|| "UnityFS total uncompressed size overflow".to_string())?;
+        total_comp = total_comp
+            .checked_add(c)
+            .ok_or_else(|| "UnityFS total compressed size overflow".to_string())?;
+    }
+    if data_pos.checked_add(total_comp).is_none_or(|end| end > raw.len()) {
+        return Err("UnityFS block payload exceeds bundle length".to_string());
+    }
+    let max_uncomp = raw
+        .len()
+        .saturating_mul(256)
+        .saturating_add(65536)
+        .min(MAX_BUNDLE_UNCOMP);
+    if total_uncomp > max_uncomp {
+        return Err(format!("UnityFS total uncompressed size {total_uncomp} exceeds safety limit"));
     }
 
     let mut all_data = vec![0u8; total_uncomp];
@@ -258,10 +361,16 @@ fn unpack_inner(raw: &[u8], keep_orig_blocks: bool) -> Result<UnityBundleData, S
     let mut cur_pos = data_pos;
 
     for i in 0..block_count {
-        let u = read_u32_be(&info, 20 + i * 10) as usize;
-        let c = read_u32_be(&info, 24 + i * 10) as usize;
-        let bf = read_u16_be(&info, 28 + i * 10);
-        let slice = &raw[cur_pos..cur_pos + c];
+        let base = 20 + i * 10;
+        let u = read_u32_be(&info, base)? as usize;
+        let c = read_u32_be(&info, base + 4)? as usize;
+        let bf = read_u16_be(&info, base + 8)?;
+        let end_c = cur_pos
+            .checked_add(c)
+            .ok_or_else(|| "UnityFS block read overflow".to_string())?;
+        let slice = raw
+            .get(cur_pos..end_c)
+            .ok_or_else(|| format!("UnityFS block {i} out of bounds"))?;
         let dec = if (bf & 0x3F) == 0 {
             slice.to_vec()
         } else if (bf & 0x100) != 0 {
@@ -271,6 +380,9 @@ fn unpack_inner(raw: &[u8], keep_orig_blocks: bool) -> Result<UnityBundleData, S
         } else {
             return Err(format!("Unsupported UnityFS block flags: 0x{bf:04X}"));
         };
+        if dec.len() != u {
+            return Err(format!("UnityFS block {i} decoded length mismatch: {} != {u}", dec.len()));
+        }
 
         if keep_orig_blocks {
             // Store 36-byte (CRC32 + SHA-256) fingerprint instead of raw 128KB block (saves ~180 MB on static_package!)
@@ -283,33 +395,52 @@ fn unpack_inner(raw: &[u8], keep_orig_blocks: bool) -> Result<UnityBundleData, S
                 uncompressed_sha256: sha256_bytes(&dec),
             });
         }
-        all_data[out_pos..out_pos + u].copy_from_slice(&dec);
-        out_pos += u;
-        cur_pos += c;
+        let end_u = out_pos
+            .checked_add(u)
+            .ok_or_else(|| "UnityFS block output overflow".to_string())?;
+        let dst = all_data
+            .get_mut(out_pos..end_u)
+            .ok_or_else(|| format!("UnityFS block {i} output out of bounds"))?;
+        dst.copy_from_slice(&dec);
+        out_pos = end_u;
+        cur_pos = end_c;
     }
 
-    let mut dp = 20 + block_count * 10;
-    let node_count = read_u32_be(&info, dp) as usize;
-    dp += 4;
+    let mut dp = blocks_end;
+    let node_count_i32 = read_u32_be(&info, dp)? as i32;
+    if node_count_i32 < 0 {
+        return Err(format!("Negative UnityFS node count: {node_count_i32}"));
+    }
+    let node_count = node_count_i32 as usize;
+    dp = dp.checked_add(4).ok_or_else(|| "UnityFS node offset overflow".to_string())?;
+    let min_node_bytes = node_count
+        .checked_mul(21)
+        .ok_or_else(|| "UnityFS node count overflow".to_string())?;
+    if dp.checked_add(min_node_bytes).is_none_or(|end| end > info.len()) {
+        return Err("UnityFS node table truncated".to_string());
+    }
     let mut nodes = Vec::with_capacity(node_count);
     for _ in 0..node_count {
-        let off = read_i64_be(&info, dp) as usize;
-        dp += 8;
-        let sz = read_i64_be(&info, dp) as usize;
-        dp += 8;
-        let n_flags = read_u32_be(&info, dp);
-        dp += 4;
-        let ns = dp;
-        while info[dp] != 0 {
-            dp += 1;
-        }
-        let name = String::from_utf8_lossy(&info[ns..dp]).into_owned();
-        dp += 1;
+        let off_i64 = read_i64_be(&info, dp)?;
+        let sz_i64 = read_i64_be(&info, dp + 8)?;
+        let n_flags = read_u32_be(&info, dp + 16)?;
+        dp = dp.checked_add(20).ok_or_else(|| "UnityFS node entry overflow".to_string())?;
+        let off = usize::try_from(off_i64)
+            .map_err(|_| format!("Negative UnityFS node offset: {off_i64}"))?;
+        let sz = usize::try_from(sz_i64)
+            .map_err(|_| format!("Negative UnityFS node size: {sz_i64}"))?;
+        let name = read_cstr(&info, &mut dp)?;
+        let node_end = off
+            .checked_add(sz)
+            .ok_or_else(|| format!("UnityFS node '{name}' span overflow"))?;
         // Zero-copy fast path for single-node bundles covering the whole buffer (saves ~180 MB on static_package!)
         let node_data = if node_count == 1 && off == 0 && sz == all_data.len() {
             std::mem::take(&mut all_data)
         } else {
-            all_data[off..off + sz].to_vec()
+            all_data
+                .get(off..node_end)
+                .ok_or_else(|| format!("UnityFS node '{name}' range out of bounds"))?
+                .to_vec()
         };
         nodes.push(UnityBundleNode {
             name,
@@ -340,35 +471,75 @@ pub fn verify_repacked_roundtrip(
         return Err("UnityFS roundtrip verification failed: bad magic".into());
     }
     let mut p = 12usize;
-    while raw[p] != 0 { p += 1; }
-    p += 1;
-    while raw[p] != 0 { p += 1; }
-    p += 1;
-    let file_size = read_i64_be(raw, p) as usize;
-    let comp_info_size = read_u32_be(raw, p + 8) as usize;
-    let uncomp_info_size = read_u32_be(raw, p + 12) as usize;
-    let flags = read_u32_be(raw, p + 16);
-    p += 20;
-    if (flags & 0x400) != 0 { p += 70; }
-    p = (p + 15) & !15;
-    let info_start = if (flags & 0x80) != 0 { file_size - comp_info_size } else { p };
-    let comp_info = &raw[info_start..info_start + comp_info_size];
+    let _ = read_cstr(raw, &mut p)?;
+    let _ = read_cstr(raw, &mut p)?;
+    let file_size_i64 = read_i64_be(raw, p)?;
+    let file_size = usize::try_from(file_size_i64)
+        .map_err(|_| "UnityFS roundtrip invalid file_size".to_string())?;
+    let comp_info_size = read_u32_be(raw, p.checked_add(8).ok_or_else(|| "Offset overflow".to_string())?)? as usize;
+    let uncomp_info_size = read_u32_be(raw, p.checked_add(12).ok_or_else(|| "Offset overflow".to_string())?)? as usize;
+    let flags = read_u32_be(raw, p.checked_add(16).ok_or_else(|| "Offset overflow".to_string())?)?;
+    p = p.checked_add(20).ok_or_else(|| "Offset overflow".to_string())?;
+    if (flags & 0x400) != 0 {
+        p = p.checked_add(70).ok_or_else(|| "Offset overflow".to_string())?;
+    }
+    p = p.checked_add(15).ok_or_else(|| "Offset overflow".to_string())? & !15;
+    let info_start = if (flags & 0x80) != 0 {
+        file_size
+            .checked_sub(comp_info_size)
+            .ok_or_else(|| "UnityFS roundtrip blocksInfo underflow".to_string())?
+    } else {
+        p
+    };
+    let info_end = info_start
+        .checked_add(comp_info_size)
+        .ok_or_else(|| "UnityFS roundtrip blocksInfo overflow".to_string())?;
+    let comp_info = raw
+        .get(info_start..info_end)
+        .ok_or_else(|| "UnityFS roundtrip blocksInfo out of bounds".to_string())?;
     let info = match flags & 0x3F {
         0 => comp_info.to_vec(),
         2 | 3 => lz4_codec::decompress_block(comp_info, uncomp_info_size)?,
         other => return Err(format!("UnityFS roundtrip unsupported info compression: {other}")),
     };
-    let block_count = read_u32_be(&info, 16) as usize;
-    let mut data_pos = if (flags & 0x80) != 0 { p } else { p + comp_info_size };
-    if (flags & 0x200) != 0 { data_pos = (data_pos + 15) & !15; }
+    let block_count_i32 = read_u32_be(&info, 16)? as i32;
+    if block_count_i32 < 0 {
+        return Err("UnityFS roundtrip negative block count".into());
+    }
+    let block_count = block_count_i32 as usize;
+    let blocks_end = block_count
+        .checked_mul(10)
+        .and_then(|n| n.checked_add(20))
+        .ok_or_else(|| "UnityFS roundtrip block table overflow".to_string())?;
+    if blocks_end > info.len() {
+        return Err("UnityFS roundtrip block table truncated".into());
+    }
+    let mut data_pos = if (flags & 0x80) != 0 {
+        p
+    } else {
+        p.checked_add(comp_info_size)
+            .ok_or_else(|| "UnityFS roundtrip data offset overflow".to_string())?
+    };
+    if (flags & 0x200) != 0 {
+        data_pos = data_pos
+            .checked_add(15)
+            .ok_or_else(|| "UnityFS roundtrip data align overflow".to_string())?
+            & !15;
+    }
 
     let mut out_pos = 0usize;
     let mut cur_pos = data_pos;
     for i in 0..block_count {
-        let u = read_u32_be(&info, 20 + i * 10) as usize;
-        let c = read_u32_be(&info, 24 + i * 10) as usize;
-        let bf = read_u16_be(&info, 28 + i * 10);
-        let slice = &raw[cur_pos..cur_pos + c];
+        let base = 20 + i * 10;
+        let u = read_u32_be(&info, base)? as usize;
+        let c = read_u32_be(&info, base + 4)? as usize;
+        let bf = read_u16_be(&info, base + 8)?;
+        let end_c = cur_pos
+            .checked_add(c)
+            .ok_or_else(|| "UnityFS roundtrip block overflow".to_string())?;
+        let slice = raw
+            .get(cur_pos..end_c)
+            .ok_or_else(|| format!("UnityFS roundtrip block {i} out of bounds"))?;
         let dec = if (bf & 0x3F) == 0 {
             Cow::Borrowed(slice)
         } else if (bf & 0x100) != 0 {
@@ -378,30 +549,30 @@ pub fn verify_repacked_roundtrip(
         } else {
             return Err(format!("UnityFS roundtrip unsupported block flags: 0x{bf:04X}"));
         };
-        if out_pos + u > expected_plain.len() || dec.as_ref() != &expected_plain[out_pos..out_pos + u] {
+        let end_u = out_pos
+            .checked_add(u)
+            .ok_or_else(|| "UnityFS roundtrip output overflow".to_string())?;
+        if expected_plain.get(out_pos..end_u) != Some(dec.as_ref()) {
             return Err(format!("UnityFS roundtrip verification failed at block {i}"));
         }
-        out_pos += u;
-        cur_pos += c;
+        out_pos = end_u;
+        cur_pos = end_c;
     }
     if out_pos != expected_plain.len() {
         return Err(format!("UnityFS roundtrip total length mismatch: {out_pos} != {}", expected_plain.len()));
     }
-    let mut dp = 20 + block_count * 10;
-    let node_count = read_u32_be(&info, dp) as usize;
-    dp += 4;
-    if node_count != expected_nodes.len() {
+    let mut dp = blocks_end;
+    let node_count_i32 = read_u32_be(&info, dp)? as i32;
+    if node_count_i32 < 0 || node_count_i32 as usize != expected_nodes.len() {
         return Err("UnityFS roundtrip verification failed: node count mismatch".into());
     }
+    dp = dp.checked_add(4).ok_or_else(|| "UnityFS roundtrip node offset overflow".to_string())?;
     for (exp_off, exp_sz, exp_flags, exp_name) in expected_nodes {
-        let off = read_i64_be(&info, dp);
-        let sz = read_i64_be(&info, dp + 8);
-        let nf = read_u32_be(&info, dp + 16);
-        dp += 20;
-        let ns = dp;
-        while info[dp] != 0 { dp += 1; }
-        let name = String::from_utf8_lossy(&info[ns..dp]);
-        dp += 1;
+        let off = read_i64_be(&info, dp)?;
+        let sz = read_i64_be(&info, dp + 8)?;
+        let nf = read_u32_be(&info, dp + 16)?;
+        dp = dp.checked_add(20).ok_or_else(|| "UnityFS roundtrip node entry overflow".to_string())?;
+        let name = read_cstr(&info, &mut dp)?;
         if off != *exp_off || sz != *exp_sz || nf != *exp_flags || name != exp_name.as_str() {
             return Err(format!("UnityFS roundtrip node mismatch: {exp_name}"));
         }
@@ -691,4 +862,83 @@ pub fn repack_flexible(
         verify_repacked_roundtrip(&output, &plain_all, &node_ranges)?;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_uncompressed_bundle(info_bytes: &[u8], payload: &[u8], flags: u32) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(UNITY_FS_MAGIC);
+        raw.extend_from_slice(&7u32.to_be_bytes());
+        raw.extend_from_slice(b"5.x.x\0");
+        raw.extend_from_slice(b"2022.3.0f1\0");
+        let size_pos = raw.len();
+        raw.extend_from_slice(&0i64.to_be_bytes()); // file_size placeholder
+        raw.extend_from_slice(&(info_bytes.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&(info_bytes.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&flags.to_be_bytes());
+        while (raw.len() & 15) != 0 {
+            raw.push(0);
+        }
+        raw.extend_from_slice(info_bytes);
+        raw.extend_from_slice(payload);
+        let total = raw.len() as i64;
+        raw[size_pos..size_pos + 8].copy_from_slice(&total.to_be_bytes());
+        raw
+    }
+
+    #[test]
+    fn unpack_rejects_truncated_negative_and_oob_buffers_without_panic() {
+        // Too short / bad magic
+        assert!(unpack(&[]).is_err());
+        assert!(unpack(b"UnityFS\0short").is_err());
+
+        // Unterminated C-string in header (previously panicked in while raw[p] != 0)
+        let mut unterminated = vec![b'A'; 64];
+        unterminated[..8].copy_from_slice(UNITY_FS_MAGIC);
+        assert!(unpack(&unterminated).is_err());
+        assert!(unpack_readonly(&unterminated).is_err());
+
+        // Negative block_count (-1) in blocksInfo
+        let mut info_neg_blk = vec![0u8; 24];
+        info_neg_blk[16..20].copy_from_slice(&(-1i32).to_be_bytes());
+        let buf_neg_blk = make_uncompressed_bundle(&info_neg_blk, &[], 0);
+        assert!(unpack(&buf_neg_blk).is_err());
+
+        // Huge uncompressed block size claiming 2 GiB from 0-byte payload
+        let mut info_huge_u = Vec::new();
+        info_huge_u.extend_from_slice(&[0u8; 16]);
+        info_huge_u.extend_from_slice(&1i32.to_be_bytes()); // 1 block
+        info_huge_u.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes()); // u
+        info_huge_u.extend_from_slice(&4u32.to_be_bytes()); // c
+        info_huge_u.extend_from_slice(&0x0003u16.to_be_bytes()); // lz4
+        info_huge_u.extend_from_slice(&0i32.to_be_bytes()); // 0 nodes
+        let buf_huge_u = make_uncompressed_bundle(&info_huge_u, &[0u8; 4], 0);
+        assert!(unpack(&buf_huge_u).is_err());
+
+        // OOB node slice (node asks for offset=0, size=9999 on 4-byte payload)
+        let mut info_oob_node = Vec::new();
+        info_oob_node.extend_from_slice(&[0u8; 16]);
+        info_oob_node.extend_from_slice(&1i32.to_be_bytes());
+        info_oob_node.extend_from_slice(&4u32.to_be_bytes()); // u
+        info_oob_node.extend_from_slice(&4u32.to_be_bytes()); // c
+        info_oob_node.extend_from_slice(&0u16.to_be_bytes()); // uncompressed
+        info_oob_node.extend_from_slice(&1i32.to_be_bytes()); // 1 node
+        info_oob_node.extend_from_slice(&0i64.to_be_bytes()); // off
+        info_oob_node.extend_from_slice(&9999i64.to_be_bytes()); // sz (OOB)
+        info_oob_node.extend_from_slice(&0u32.to_be_bytes()); // flags
+        info_oob_node.extend_from_slice(b"cab\0");
+        let buf_oob_node = make_uncompressed_bundle(&info_oob_node, &[1, 2, 3, 4], 0);
+        assert!(unpack(&buf_oob_node).is_err());
+
+        // Negative node count
+        let mut info_neg_node = Vec::new();
+        info_neg_node.extend_from_slice(&[0u8; 16]);
+        info_neg_node.extend_from_slice(&0i32.to_be_bytes()); // 0 blocks
+        info_neg_node.extend_from_slice(&(-1i32).to_be_bytes()); // -1 nodes
+        let buf_neg_node = make_uncompressed_bundle(&info_neg_node, &[], 0);
+        assert!(unpack(&buf_neg_node).is_err());
+    }
 }

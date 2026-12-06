@@ -55,13 +55,25 @@ fn hash_tree_recursive(root: &Path, cur: &Path, out: &mut BTreeMap<String, Strin
     Ok(())
 }
 
+fn powershell_exe_path() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 fn zip_directory_ps(src_dir: &Path, dst_zip: &Path) -> Result<(), String> {
     if let Some(parent) = dst_zip.parent() {
         if !parent.as_os_str().is_empty() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     }
     if dst_zip.exists() { fs::remove_file(dst_zip).map_err(|e| e.to_string())?; }
     let ps = "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:IMUGI_SRC, $env:IMUGI_DST, [System.IO.Compression.CompressionLevel]::Optimal, $false)";
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(powershell_exe_path());
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps])
         .env("IMUGI_SRC", src_dir)
         .env("IMUGI_DST", dst_zip);
@@ -137,9 +149,12 @@ where
             supported_game_versions: args.supported_game_versions.clone(),
             use_thai_shaper: args.target_lang.eq_ignore_ascii_case("th"),
             master_path: Some("pack/translation_master.json".into()),
+            override_dir: Some("pack/override".into()),
             fonts_dir: None,
             channel_url: None,
             master_sha256: Some(master_sha.clone()),
+            min_hub_version: None,
+            required_features: Vec::new(),
             translation_source: Some(format!(
                 "{} ({eng})",
                 if args.source_tool.trim().is_empty() { "imugi-toolkit" } else { args.source_tool.trim() }
@@ -211,6 +226,10 @@ mod tests {
         let (_, _, f_d, s_d) = build_override_mod_pack(&args_dir, write_mock, &mut |_, _| {}).unwrap();
         assert_eq!((f_d, s_d), (1, 1));
         assert!(out_dir.join("pack.json").is_file());
+        let pack_meta: ModPackMeta = serde_json::from_str(&fs::read_to_string(out_dir.join("pack.json")).unwrap()).unwrap();
+        assert_eq!(pack_meta.override_dir.as_deref(), Some("pack/override"));
+        assert!(pack_meta.min_hub_version.is_none());
+        assert!(pack_meta.required_features.is_empty());
         assert!(out_dir.join("pack/pack_manifest.json").is_file());
         assert!(out_dir.join("pack/override/data/strings.json").is_file());
 

@@ -137,9 +137,15 @@ pub struct ModPackMeta {
     pub supported_game_versions: Vec<String>,
     pub use_thai_shaper: bool,
     pub master_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_dir: Option<String>,
     pub fonts_dir: Option<String>,
     pub channel_url: Option<String>,
     pub master_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_hub_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_source: Option<String>,
     pub description: String,
@@ -187,17 +193,22 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(encode_sha256_hex(hasher.finalize()))
 }
 
+pub fn sibling_tmp_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
+}
+
 pub fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("Mkdir failed {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("imugi_ext_tmp");
+    let tmp = sibling_tmp_path(path);
     fs::write(&tmp, data).map_err(|e| format!("Write failed {}: {e}", tmp.display()))?;
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("Replace failed {}: {e}", path.display()))?;
-    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Finalize failed {}: {e}", path.display())
@@ -270,6 +281,31 @@ mod tests {
         let large_p = tmp.join("large.bin");
         fs::write(&large_p, &payload).unwrap();
         assert_eq!(sha256_file_hex(&large_p).unwrap(), sha256_bytes_hex(&payload));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_bytes_atomic_overwrites_in_place_via_pid_sibling() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_atomic_write_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("state.json");
+
+        let sib = sibling_tmp_path(&target);
+        assert_eq!(
+            sib.file_name().and_then(|n| n.to_str()),
+            Some(format!("state.json.tmp.{}", std::process::id()).as_str())
+        );
+
+        write_bytes_atomic(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        write_bytes_atomic(&target, b"second_longer_payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second_longer_payload");
+        assert!(!sib.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

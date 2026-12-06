@@ -430,7 +430,7 @@ pub fn run_migrate(
     if let Some(parent) = out_delta_path.parent() {
         if !parent.as_os_str().is_empty() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     }
-    let tmp = out_delta_path.with_extension("jsonl.tmp");
+    let tmp = crate::schema::sibling_tmp_path(out_delta_path);
     let f = File::create(&tmp).map_err(|e| format!("Create {}: {e}", tmp.display()))?;
     let mut w = BufWriter::new(f);
     for rec in &delta {
@@ -438,7 +438,6 @@ pub fn run_migrate(
     }
     w.flush().map_err(|e| e.to_string())?;
     drop(w);
-    if out_delta_path.exists() { let _ = fs::remove_file(out_delta_path); }
     fs::rename(&tmp, out_delta_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Finalize {}: {e}", out_delta_path.display())

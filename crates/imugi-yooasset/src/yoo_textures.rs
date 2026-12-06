@@ -45,11 +45,11 @@ pub fn load_recipes(pack_dir: &Path) -> Result<Vec<TextureRecipe>, String> {
     let mut doc: TextureRecipeFile = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Invalid texture recipes {}: {e}", cfg_path.display()))?;
     for rec in &mut doc.textures {
-        let rel = rec.png.trim().replace('\\', "/");
+        let rel = rec.png.trim();
         if rel.is_empty() {
             return Err(format!("Empty png path in textures.json for {}", rec.asset_path));
         }
-        let resolved = safe_stage_path(base_dir, &rel)?;
+        let resolved = safe_stage_path(base_dir, rel)?;
         if !resolved.is_file() {
             return Err(format!("Texture PNG not found: {} (from {})", resolved.display(), rec.png));
         }
@@ -127,7 +127,7 @@ pub fn extract_textures(
     let cfg = YooAssetConfig::load_optional(driver_config)?;
     let (data_dir, _, _) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())
         .ok_or_else(|| format!("Cannot locate YooAsset *_Data folder inside {}", game_dir.display()))?;
-    let explicit_keys = resolve_explicit_keys_path(&cfg, &[&data_dir, game_dir]);
+    let explicit_keys = resolve_explicit_keys_path(&cfg, &[&data_dir, game_dir])?;
     mmap_codec::configure_for_game_dir(&data_dir, explicit_keys.as_deref(), cfg.mmap_header_sha256.as_deref())?;
 
     let raw_base_mf = YooManifest::parse_file(&find_manifest(&data_dir, &cfg.vstring_package)?)?;
@@ -177,16 +177,16 @@ pub fn extract_textures(
 
     for seg in segs {
         let raw = fs::read(&seg.pack_path).map_err(|e| e.to_string())?;
-        if seg.offset + seg.size > raw.len() {
-            continue;
-        }
-        let Ok(mut ub) = unity_bundle::unpack_readonly(&raw[seg.offset..seg.offset + seg.size]) else {
+        let Some(seg_slice) = seg.offset.checked_add(seg.size).and_then(|end| raw.get(seg.offset..end)) else {
             continue;
         };
-        if ub.nodes.is_empty() {
+        let Ok(mut ub) = unity_bundle::unpack_readonly(seg_slice) else {
             continue;
-        }
-        let cab_data = std::mem::take(&mut ub.nodes[0].data);
+        };
+        let Some(node0) = ub.nodes.first_mut() else {
+            continue;
+        };
+        let cab_data = std::mem::take(&mut node0.data);
         let Ok(doc) = serialized_file::SerializedFileDoc::parse(cab_data) else {
             continue;
         };
@@ -195,15 +195,15 @@ pub fn extract_textures(
                 continue;
             };
             let raw_img: Option<&[u8]> = if let Some((s, e)) = info.inline_range {
-                Some(&obj.data[s..e])
+                obj.data.get(s..e)
             } else if info.stream_size > 0 && !info.stream_path.is_empty() {
                 let want = info.stream_path.rsplit('/').next().unwrap_or(&info.stream_path);
                 ub.nodes
                     .iter()
                     .find(|n| n.name.eq_ignore_ascii_case(want))
                     .and_then(|n| {
-                        let s = info.stream_offset as usize;
-                        let e = s + info.stream_size as usize;
+                        let s = usize::try_from(info.stream_offset).ok()?;
+                        let e = s.checked_add(info.stream_size as usize)?;
                         n.data.get(s..e)
                     })
             } else {

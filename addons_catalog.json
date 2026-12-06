@@ -7,9 +7,9 @@
                        "id":  "imugi-toolkit",
                        "name":  "Imugi Toolkit",
                        "addon_type":  "toolkit",
-                       "version":  "1.1.0",
+                       "version":  "1.1.2",
                        "author":  "NiRU",
-                       "description":  "4-tier multi-engine localization toolkit and staged patcher (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON): Tier 1 engine probe \u0026 native extraction, Tier 2 strict 3-tier migration \u0026 Pure-Unicode sanitize, Tier 3 QA \u0026 TTF glyph pixel-width audit + HTML review export, Tier 4 semantic in-place YooAsset manifest patching (100% FlexibleSlot static_ui), TMP font-metric calibration, and declarative PNG texture recipes",
+                       "description":  "Localization toolkit and patcher for YooAsset 2.3.1, RPG Maker MV/MZ, and Godot CSV/JSON: extract text, migrate translations across updates, run QA checks, and build or apply language packs.",
                        "engines":  [
                                        "yooasset_v231",
                                        "rpgmaker_mv_mz",
@@ -18,9 +18,9 @@
                        "cover_file":  "assets/imugi-toolkit-cover.png",
                        "icon_file":  "assets/imugi-toolkit-icon.png",
                        "exe_rel":  "bin/imugi-toolkit.exe",
-                       "exe_sha256":  "d55bf1d2fffdb6f668a57ebf73efdc3a661f0364ddb41320f989164ff50d030c",
-                       "bundle_url":  "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v1.1.0/imugi-toolkit-v1.1.0.imugi-addon.zip",
-                       "bundle_sha256":  "16b968e66fa8a1f90136f2ed6e6784197293ce4c6ea9b8e83380d534c976dd66",
+                       "exe_sha256":  "2c9bdac3d414abfcc2cf418daaef099cb67cca753bb7f4206ea63220c4f3e27b",
+                       "bundle_url":  "https://github.com/NiRUNELEM/imugi-addons/releases/download/imugi-toolkit-v1.1.2/imugi-toolkit-v1.1.2.imugi-addon.zip",
+                       "bundle_sha256":  "1358c7fce9a6a7983ad3044c069db6ed43caf30c7b1fc6d58ee0be857fe3d450",
                        "actions":  [
                                        {
                                            "id":  "probe",

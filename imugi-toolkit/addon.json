@@ -3,9 +3,9 @@
   "id": "imugi-toolkit",
   "name": "Imugi Toolkit",
   "addon_type": "toolkit",
-  "version": "1.1.0",
+  "version": "1.1.2",
   "author": "NiRU",
-  "description": "4-tier multi-engine localization toolkit and staged patcher (YooAsset 2.3.1, RPG Maker MV/MZ, Godot CSV/JSON): Tier 1 engine probe & native extraction, Tier 2 strict 3-tier migration & Pure-Unicode sanitize, Tier 3 QA & TTF glyph pixel-width audit + HTML review export, Tier 4 semantic in-place YooAsset manifest patching (100% FlexibleSlot static_ui), TMP font-metric calibration, and declarative PNG texture recipes",
+  "description": "Localization toolkit and patcher for YooAsset 2.3.1, RPG Maker MV/MZ, and Godot CSV/JSON: extract text, migrate translations across updates, run QA checks, and build or apply language packs.",
   "engines": [
     "yooasset_v231",
     "rpgmaker_mv_mz",
@@ -14,7 +14,7 @@
   "cover_file": "cover.png",
   "icon_file": "icon.png",
   "exe_rel": "bin/imugi-toolkit.exe",
-  "exe_sha256": "d55bf1d2fffdb6f668a57ebf73efdc3a661f0364ddb41320f989164ff50d030c",
+  "exe_sha256": "2c9bdac3d414abfcc2cf418daaef099cb67cca753bb7f4206ea63220c4f3e27b",
   "actions": [
     {
       "id": "probe",

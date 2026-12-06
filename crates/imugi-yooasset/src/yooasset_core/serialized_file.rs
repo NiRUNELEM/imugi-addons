@@ -25,55 +25,89 @@ pub struct SerializedFileDoc {
 }
 
 #[inline]
-fn read_u32_be(buf: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes(buf[off..off + 4].try_into().unwrap())
+fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, String> {
+    let end = off.checked_add(4).ok_or_else(|| "SerializedFile u32 offset overflow".to_string())?;
+    let s = buf.get(off..end).ok_or_else(|| "Unexpected EOF reading SerializedFile u32".to_string())?;
+    Ok(u32::from_be_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_i64_be(buf: &[u8], off: usize) -> i64 {
-    i64::from_be_bytes(buf[off..off + 8].try_into().unwrap())
+fn read_i64_be(buf: &[u8], off: usize) -> Result<i64, String> {
+    let end = off.checked_add(8).ok_or_else(|| "SerializedFile i64 offset overflow".to_string())?;
+    let s = buf.get(off..end).ok_or_else(|| "Unexpected EOF reading SerializedFile i64".to_string())?;
+    Ok(i64::from_be_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_i32_le(buf: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+fn read_i32_le(buf: &[u8], off: usize) -> Result<i32, String> {
+    let end = off.checked_add(4).ok_or_else(|| "SerializedFile i32 offset overflow".to_string())?;
+    let s = buf.get(off..end).ok_or_else(|| "Unexpected EOF reading SerializedFile i32".to_string())?;
+    Ok(i32::from_le_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let end = off.checked_add(4).ok_or_else(|| "SerializedFile u32 offset overflow".to_string())?;
+    let s = buf.get(off..end).ok_or_else(|| "Unexpected EOF reading SerializedFile u32".to_string())?;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 #[inline]
-fn read_i64_le(buf: &[u8], off: usize) -> i64 {
-    i64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+fn read_i64_le(buf: &[u8], off: usize) -> Result<i64, String> {
+    let end = off.checked_add(8).ok_or_else(|| "SerializedFile i64 offset overflow".to_string())?;
+    let s = buf.get(off..end).ok_or_else(|| "Unexpected EOF reading SerializedFile i64".to_string())?;
+    Ok(i64::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn try_read_object_name(cls: i32, data: &[u8]) -> String {
-    if (cls == 49 || cls == 128) && data.len() >= 4 {
-        let nl = read_i32_le(data, 0);
-        if nl > 0 && nl < 256 && 4 + (nl as usize) <= data.len() {
-            return String::from_utf8_lossy(&data[4..4 + nl as usize]).into_owned();
+    if cls == 49 || cls == 128 {
+        if let Ok(nl) = read_i32_le(data, 0) {
+            if nl > 0 && nl < 256 {
+                if let Some(slice) = data.get(4..4 + nl as usize) {
+                    return String::from_utf8_lossy(slice).into_owned();
+                }
+            }
         }
-    } else if cls == 114 && data.len() >= 32 {
-        let nl = read_i32_le(data, 28);
-        if nl > 0 && nl < 256 && 32 + (nl as usize) <= data.len() {
-            return String::from_utf8_lossy(&data[32..32 + nl as usize]).into_owned();
+    } else if cls == 114 {
+        if let Ok(nl) = read_i32_le(data, 28) {
+            if nl > 0 && nl < 256 {
+                if let Some(slice) = data.get(32..32 + nl as usize) {
+                    return String::from_utf8_lossy(slice).into_owned();
+                }
+            }
         }
     }
     String::new()
 }
 
-fn read_aligned_string(data: &[u8], p: &mut usize) -> String {
-    let len = read_i32_le(data, *p) as usize;
-    *p += 4;
+fn read_aligned_string(data: &[u8], p: &mut usize) -> Result<String, String> {
+    let len_i32 = read_i32_le(data, *p)?;
+    if len_i32 < 0 {
+        return Err(format!("Negative string length in SerializedFile: {len_i32}"));
+    }
+    let len = len_i32 as usize;
+    let start = p
+        .checked_add(4)
+        .ok_or_else(|| "SerializedFile string offset overflow".to_string())?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| "SerializedFile string length overflow".to_string())?;
+    let slice = data
+        .get(start..end)
+        .ok_or_else(|| "Unexpected EOF reading SerializedFile aligned string".to_string())?;
     let s = if len > 0 {
-        String::from_utf8_lossy(&data[*p..*p + len]).into_owned()
+        String::from_utf8_lossy(slice).into_owned()
     } else {
         String::new()
     };
-    *p += (len + 3) & !3;
-    s
+    let aligned = len
+        .checked_add(3)
+        .ok_or_else(|| "SerializedFile string align overflow".to_string())?
+        & !3;
+    *p = start
+        .checked_add(aligned)
+        .ok_or_else(|| "SerializedFile string next offset overflow".to_string())?;
+    Ok(s)
 }
 
 fn write_aligned_string(buf: &mut Vec<u8>, s: &str) {
@@ -89,14 +123,16 @@ impl SerializedFileDoc {
         if raw.len() < 48 {
             return Err("SerializedFile too short".to_string());
         }
-        let ver = read_u32_be(&raw, 8);
+        let ver = read_u32_be(&raw, 8)?;
         if !(22..=30).contains(&ver) {
             return Err(format!("Unsupported Unity SerializedFile version: {ver}"));
         }
-        let meta_sz = read_u32_be(&raw, 20);
-        let file_sz = read_i64_be(&raw, 24);
-        let data_off = read_i64_be(&raw, 32);
-        if file_sz <= 0 || file_sz as usize > raw.len() || data_off < 48 || data_off as usize > raw.len() {
+        let meta_sz = read_u32_be(&raw, 20)?;
+        let file_sz = read_i64_be(&raw, 24)?;
+        let data_off = read_i64_be(&raw, 32)?;
+        let file_sz_u = usize::try_from(file_sz).map_err(|_| "Invalid SerializedFile file_sz".to_string())?;
+        let data_off_u = usize::try_from(data_off).map_err(|_| "Invalid SerializedFile data_off".to_string())?;
+        if file_sz <= 0 || file_sz_u > raw.len() || data_off < 48 || data_off_u > raw.len() {
             return Err("Invalid SerializedFile header offsets".to_string());
         }
 
@@ -104,67 +140,121 @@ impl SerializedFileDoc {
         while p < raw.len() && raw[p] != 0 {
             p += 1;
         }
-        if p + 10 > raw.len() { return Err("Truncated SerializedFile header".into()); }
-        p += 1; // unityVersion
+        if p >= raw.len() || p.checked_add(10).is_none_or(|end| end > raw.len()) {
+            return Err("Truncated SerializedFile header".into());
+        }
+        p += 1; // unityVersion NUL
         p += 4; // targetPlatform
         let enable_type_tree = raw[p] != 0;
         p += 1;
-        let type_count = read_i32_le(&raw, p);
-        if type_count < 0 || type_count > 100_000 { return Err("Invalid type_count".into()); }
+        let type_count = read_i32_le(&raw, p)?;
+        if !(0..=100_000).contains(&type_count) {
+            return Err("Invalid type_count".into());
+        }
         let type_count = type_count as usize;
         p += 4;
+        let min_type_bytes = type_count
+            .checked_mul(23)
+            .ok_or_else(|| "type_count overflow".to_string())?;
+        if p.checked_add(min_type_bytes).is_none_or(|end| end > raw.len()) {
+            return Err("Truncated type table".into());
+        }
         let mut class_ids = Vec::with_capacity(type_count);
         for _ in 0..type_count {
-            if p + 23 > raw.len() { return Err("Truncated type table".into()); }
-            let cls = read_i32_le(&raw, p);
+            if p.checked_add(23).is_none_or(|end| end > raw.len()) {
+                return Err("Truncated type table".into());
+            }
+            let cls = read_i32_le(&raw, p)?;
             p += 4;
             class_ids.push(cls);
             p += 3; // isStripped (1) + scriptTypeIndex (2)
             if cls == 114 {
-                p += 16; // scriptID
+                p = p.checked_add(16).ok_or_else(|| "Type table offset overflow".to_string())?; // scriptID
             }
-            p += 16; // oldTypeHash
-            if p > raw.len() { return Err("Truncated type hash".into()); }
+            p = p.checked_add(16).ok_or_else(|| "Type table offset overflow".to_string())?; // oldTypeHash
+            if p > raw.len() {
+                return Err("Truncated type hash".into());
+            }
             if enable_type_tree {
-                if p + 8 > raw.len() { return Err("Truncated type tree header".into()); }
-                let node_count = read_i32_le(&raw, p) as usize;
+                let node_count_i32 = read_i32_le(&raw, p)?;
                 p += 4;
-                let str_buf_len = read_i32_le(&raw, p) as usize;
+                let str_buf_len_i32 = read_i32_le(&raw, p)?;
                 p += 4;
-                p = p.saturating_add(node_count.saturating_mul(32)).saturating_add(str_buf_len);
-                if p + 4 > raw.len() { return Err("Truncated type tree body".into()); }
-                let dep_count = read_i32_le(&raw, p) as usize;
-                p = p.saturating_add(4).saturating_add(dep_count.saturating_mul(4));
-                if p > raw.len() { return Err("Truncated type tree deps".into()); }
+                if node_count_i32 < 0 || str_buf_len_i32 < 0 {
+                    return Err("Negative type tree length".into());
+                }
+                let nodes_bytes = (node_count_i32 as usize)
+                    .checked_mul(32)
+                    .ok_or_else(|| "Type tree nodes overflow".to_string())?;
+                p = p
+                    .checked_add(nodes_bytes)
+                    .and_then(|v| v.checked_add(str_buf_len_i32 as usize))
+                    .ok_or_else(|| "Type tree body overflow".to_string())?;
+                if p.checked_add(4).is_none_or(|end| end > raw.len()) {
+                    return Err("Truncated type tree body".into());
+                }
+                let dep_count_i32 = read_i32_le(&raw, p)?;
+                if dep_count_i32 < 0 {
+                    return Err("Negative type tree dep count".into());
+                }
+                let deps_bytes = (dep_count_i32 as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| "Type tree deps overflow".to_string())?;
+                p = p
+                    .checked_add(4)
+                    .and_then(|v| v.checked_add(deps_bytes))
+                    .ok_or_else(|| "Type tree deps offset overflow".to_string())?;
+                if p > raw.len() {
+                    return Err("Truncated type tree deps".into());
+                }
             }
         }
 
-        if p + 4 > raw.len() { return Err("Truncated object count".into()); }
-        let obj_count = read_i32_le(&raw, p);
-        if obj_count < 0 || obj_count > 500_000 { return Err("Invalid obj_count".into()); }
+        let obj_count = read_i32_le(&raw, p)?;
+        if !(0..=500_000).contains(&obj_count) {
+            return Err("Invalid obj_count".into());
+        }
         let obj_count = obj_count as usize;
         p += 4;
+        let min_obj_bytes = obj_count
+            .checked_mul(24)
+            .ok_or_else(|| "obj_count overflow".to_string())?;
+        if p.checked_add(min_obj_bytes).is_none_or(|end| end > raw.len()) {
+            return Err("Truncated object table".into());
+        }
         let mut objs = Vec::with_capacity(obj_count);
         for i in 0..obj_count {
-            p = (p + 3) & !3;
-            if p + 24 > raw.len() { return Err("Truncated object entry".into()); }
+            p = p.checked_add(3).ok_or_else(|| "Object align overflow".to_string())? & !3;
+            if p.checked_add(24).is_none_or(|end| end > raw.len()) {
+                return Err("Truncated object entry".into());
+            }
             let entry_off = p;
-            let path_id = read_i64_le(&raw, p);
+            let path_id = read_i64_le(&raw, p)?;
             p += 8;
-            let byte_start = read_i64_le(&raw, p);
+            let byte_start = read_i64_le(&raw, p)?;
             p += 8;
-            let byte_size = read_u32_le(&raw, p);
+            let byte_size = read_u32_le(&raw, p)?;
             p += 4;
-            let type_id = read_i32_le(&raw, p);
+            let type_id = read_i32_le(&raw, p)?;
             p += 4;
-            let Some(&cls) = (type_id >= 0).then(|| class_ids.get(type_id as usize)).flatten() else {
+            let Some(&cls) = usize::try_from(type_id).ok().and_then(|idx| class_ids.get(idx)) else {
                 return Err("Invalid object type_id".into());
             };
 
-            let abs = (data_off + byte_start) as usize;
-            let end = abs.checked_add(byte_size as usize).ok_or_else(|| "Object span overflow".to_string())?;
-            if byte_start < 0 || end > raw.len() { return Err("Object data out of bounds".into()); }
-            let obj_data = raw[abs..end].to_vec();
+            if byte_start < 0 {
+                return Err("Negative object byte_start".into());
+            }
+            let abs_i64 = data_off
+                .checked_add(byte_start)
+                .ok_or_else(|| "Object start overflow".to_string())?;
+            let abs = usize::try_from(abs_i64).map_err(|_| "Object start invalid".to_string())?;
+            let end = abs
+                .checked_add(byte_size as usize)
+                .ok_or_else(|| "Object span overflow".to_string())?;
+            let obj_data = raw
+                .get(abs..end)
+                .ok_or_else(|| "Object data out of bounds".to_string())?
+                .to_vec();
             let name = try_read_object_name(cls, &obj_data);
 
             objs.push(SerializedObjectEntry {
@@ -251,95 +341,125 @@ impl SerializedFileDoc {
 
 pub fn extract_font_data(font_obj_data: &[u8]) -> Option<(String, Vec<u8>)> {
     let mut p = 0usize;
-    let name = read_aligned_string(font_obj_data, &mut p);
-    if p + 56 > font_obj_data.len() {
+    let name = read_aligned_string(font_obj_data, &mut p).ok()?;
+    p = p.checked_add(52)?;
+    let rect_count = usize::try_from(read_i32_le(font_obj_data, p).ok()?).ok()?;
+    p = p.checked_add(4)?.checked_add(rect_count.checked_mul(44)?)?;
+    let kern_count = usize::try_from(read_i32_le(font_obj_data, p).ok()?).ok()?;
+    p = p.checked_add(4)?.checked_add(kern_count.checked_mul(8)?)?.checked_add(4)?;
+    let fd_len = usize::try_from(read_i32_le(font_obj_data, p).ok()?).ok()?;
+    if fd_len == 0 {
         return None;
     }
-    p += 52;
-    let rect_count = read_i32_le(font_obj_data, p).max(0) as usize;
-    p = p.checked_add(4 + rect_count.checked_mul(44)?)?;
-    if p + 4 > font_obj_data.len() {
-        return None;
-    }
-    let kern_count = read_i32_le(font_obj_data, p).max(0) as usize;
-    p = p.checked_add(4 + kern_count.checked_mul(8)?)?.checked_add(4)?;
-    if p + 4 > font_obj_data.len() {
-        return None;
-    }
-    let fd_len = read_i32_le(font_obj_data, p).max(0) as usize;
-    if fd_len == 0 || p + 4 + fd_len > font_obj_data.len() {
-        return None;
-    }
-    Some((name, font_obj_data[p + 4..p + 4 + fd_len].to_vec()))
+    let start = p.checked_add(4)?;
+    let end = start.checked_add(fd_len)?;
+    Some((name, font_obj_data.get(start..end)?.to_vec()))
 }
 
-pub fn replace_font_data(jp_font_obj_data: &[u8], new_font_bytes: &[u8]) -> Vec<u8> {
+pub fn replace_font_data(jp_font_obj_data: &[u8], new_font_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut p = 0usize;
-    let _ = read_aligned_string(jp_font_obj_data, &mut p); // m_Name
-    p += 52;
-    let rect_count = read_i32_le(jp_font_obj_data, p) as usize;
-    p += 4 + rect_count * 44;
-    let kern_count = read_i32_le(jp_font_obj_data, p) as usize;
-    p += 4 + kern_count * 8;
-    p += 4; // m_PixelScale
+    let _ = read_aligned_string(jp_font_obj_data, &mut p)?; // m_Name
+    p = p.checked_add(52).ok_or_else(|| "Font header offset overflow".to_string())?;
+    let rect_count = usize::try_from(read_i32_le(jp_font_obj_data, p)?)
+        .map_err(|_| "Negative font rect_count".to_string())?;
+    p = p
+        .checked_add(4)
+        .and_then(|v| v.checked_add(rect_count.checked_mul(44)?))
+        .ok_or_else(|| "Font rect table overflow".to_string())?;
+    let kern_count = usize::try_from(read_i32_le(jp_font_obj_data, p)?)
+        .map_err(|_| "Negative font kern_count".to_string())?;
+    p = p
+        .checked_add(4)
+        .and_then(|v| v.checked_add(kern_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(4)) // m_PixelScale
+        .ok_or_else(|| "Font kern table overflow".to_string())?;
 
     let fd_len_pos = p;
-    let old_fd_len = read_i32_le(jp_font_obj_data, p) as usize;
-    let after_old_fd = p + 4 + ((old_fd_len + 3) & !3);
+    let old_fd_len = usize::try_from(read_i32_le(jp_font_obj_data, p)?)
+        .map_err(|_| "Negative font data length".to_string())?;
+    let old_aligned = old_fd_len
+        .checked_add(3)
+        .ok_or_else(|| "Font data align overflow".to_string())?
+        & !3;
+    let after_old_fd = p
+        .checked_add(4)
+        .and_then(|v| v.checked_add(old_aligned))
+        .ok_or_else(|| "Font data tail overflow".to_string())?;
+    let tail = jp_font_obj_data
+        .get(after_old_fd..)
+        .ok_or_else(|| "Font object truncated before tail".to_string())?;
+    let head = jp_font_obj_data
+        .get(..fd_len_pos)
+        .ok_or_else(|| "Font object truncated before data".to_string())?;
 
     let mut out = Vec::with_capacity(
-        fd_len_pos + 4 + new_font_bytes.len() + (jp_font_obj_data.len() - after_old_fd) + 8,
+        fd_len_pos + 4 + new_font_bytes.len() + tail.len() + 8,
     );
-    out.extend_from_slice(&jp_font_obj_data[..fd_len_pos]);
+    out.extend_from_slice(head);
     out.extend_from_slice(&(new_font_bytes.len() as i32).to_le_bytes());
     out.extend_from_slice(new_font_bytes);
     let pad = (4 - (new_font_bytes.len() & 3)) & 3;
     out.resize(out.len() + pad, 0);
-    out.extend_from_slice(&jp_font_obj_data[after_old_fd..]);
-    out
+    out.extend_from_slice(tail);
+    Ok(out)
 }
 
 pub fn clear_tmp_character_table(sdf_obj_data: &[u8]) -> Result<Vec<u8>, String> {
     let mut p = 28usize; // m_GameObject(12) + m_Enabled(4) + m_Script(12)
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Name
-    p += 4; // hashCode
-    p += 12; // material
-    p += 4; // materialHashCode
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Version
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_SourceFontFileGUID
-    p += 12; // m_SourceFontFile
-    p += 4; // m_AtlasPopulationMode
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_Name
+    p = p.checked_add(4 + 12 + 4).ok_or_else(|| "TMP SDF offset overflow".to_string())?;
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_Version
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_SourceFontFileGUID
+    p = p.checked_add(12 + 4).ok_or_else(|| "TMP SDF offset overflow".to_string())?;
 
     // m_FaceInfo: m_FaceIndex(4) + m_FamilyName(str) + m_StyleName(str) + 18 x 4B fields
-    p += 4;
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_FamilyName
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_StyleName
-    p += 18 * 4;
+    p = p.checked_add(4).ok_or_else(|| "TMP SDF offset overflow".to_string())?;
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_FamilyName
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_StyleName
+    p = p.checked_add(18 * 4).ok_or_else(|| "TMP SDF offset overflow".to_string())?;
 
     // m_GlyphTable
-    let glyph_count = read_i32_le(sdf_obj_data, p) as usize;
-    p += 4 + glyph_count * 52;
+    let glyph_count = usize::try_from(read_i32_le(sdf_obj_data, p)?)
+        .map_err(|_| "Negative TMP glyph_count".to_string())?;
+    p = p
+        .checked_add(4)
+        .and_then(|v| v.checked_add(glyph_count.checked_mul(52)?))
+        .ok_or_else(|| "TMP glyph table overflow".to_string())?;
 
     // m_CharacterTable
     let char_table_pos = p;
-    let char_count = read_i32_le(sdf_obj_data, char_table_pos) as usize;
+    let char_count = usize::try_from(read_i32_le(sdf_obj_data, char_table_pos)?)
+        .map_err(|_| "Negative TMP char_count".to_string())?;
     if char_count == 0 {
         return Ok(sdf_obj_data.to_vec());
     }
 
-    let first_elem_type = read_i32_le(sdf_obj_data, char_table_pos + 4);
-    let first_scale = read_u32_le(sdf_obj_data, char_table_pos + 16);
+    let first_elem_type = read_i32_le(sdf_obj_data, char_table_pos.checked_add(4).ok_or_else(|| "TMP offset overflow".to_string())?)?;
+    let first_scale = read_u32_le(sdf_obj_data, char_table_pos.checked_add(16).ok_or_else(|| "TMP offset overflow".to_string())?)?;
     if first_elem_type != 1 || first_scale != 0x3F800000 {
         return Err(format!(
             "TMP_FontAsset m_CharacterTable offset check failed (pos={char_table_pos}, elem={first_elem_type}, scale=0x{first_scale:08X})"
         ));
     }
 
-    let after_char_table = char_table_pos + 4 + char_count * 16;
-    let mut result = vec![0u8; sdf_obj_data.len() - char_count * 16];
+    let char_bytes = char_count
+        .checked_mul(16)
+        .ok_or_else(|| "TMP character table size overflow".to_string())?;
+    let after_char_table = char_table_pos
+        .checked_add(4)
+        .and_then(|v| v.checked_add(char_bytes))
+        .ok_or_else(|| "TMP character table end overflow".to_string())?;
+    let tail = sdf_obj_data
+        .get(after_char_table..)
+        .ok_or_else(|| "TMP_FontAsset truncated in m_CharacterTable".to_string())?;
+    let new_len = sdf_obj_data
+        .len()
+        .checked_sub(char_bytes)
+        .ok_or_else(|| "TMP character table underflow".to_string())?;
+    let mut result = vec![0u8; new_len];
     result[..char_table_pos].copy_from_slice(&sdf_obj_data[..char_table_pos]);
     // count = 0 is already zeroed
-    result[char_table_pos + 4..].copy_from_slice(&sdf_obj_data[after_char_table..]);
+    result[char_table_pos + 4..].copy_from_slice(tail);
     Ok(result)
 }
 
@@ -374,17 +494,17 @@ pub fn patch_tmp_face_info(
         return Ok(sdf_obj_data.to_vec());
     }
     let mut p = 28usize; // m_GameObject(12) + m_Enabled(4) + m_Script(12)
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Name
-    p += 4 + 12 + 4; // hashCode + material + materialHashCode
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_Version
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_SourceFontFileGUID
-    p += 12 + 4; // m_SourceFontFile + m_AtlasPopulationMode
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_Name
+    p = p.checked_add(4 + 12 + 4).ok_or_else(|| "TMP FaceInfo offset overflow".to_string())?;
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_Version
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_SourceFontFileGUID
+    p = p.checked_add(12 + 4).ok_or_else(|| "TMP FaceInfo offset overflow".to_string())?;
 
     // m_FaceInfo: m_FaceIndex(4) + m_FamilyName + m_StyleName + 18 x 4B fields
-    p += 4;
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_FamilyName
-    let _ = read_aligned_string(sdf_obj_data, &mut p); // m_StyleName
-    if p + 18 * 4 > sdf_obj_data.len() {
+    p = p.checked_add(4).ok_or_else(|| "TMP FaceInfo offset overflow".to_string())?;
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_FamilyName
+    let _ = read_aligned_string(sdf_obj_data, &mut p)?; // m_StyleName
+    if p.checked_add(18 * 4).is_none_or(|end| end > sdf_obj_data.len()) {
         return Err("TMP_FontAsset m_FaceInfo truncated".into());
     }
 
@@ -412,39 +532,48 @@ pub fn patch_tmp_face_info(
     Ok(out)
 }
 
-pub fn read_static_text_pairs(obj_data: &[u8]) -> HashMap<String, String> {
+pub fn read_static_text_pairs(obj_data: &[u8]) -> Result<HashMap<String, String>, String> {
     let mut p = 28usize;
-    let _ = read_aligned_string(obj_data, &mut p); // m_Name
-    let _ = read_aligned_string(obj_data, &mut p); // version
-    let count = read_i32_le(obj_data, p) as usize;
-    p += 4;
+    let _ = read_aligned_string(obj_data, &mut p)?; // m_Name
+    let _ = read_aligned_string(obj_data, &mut p)?; // version
+    let count = usize::try_from(read_i32_le(obj_data, p)?)
+        .map_err(|_| "Negative StaticText pair count".to_string())?;
+    p = p.checked_add(4).ok_or_else(|| "StaticText offset overflow".to_string())?;
+    let min_bytes = count.checked_mul(8).ok_or_else(|| "StaticText count overflow".to_string())?;
+    if p.checked_add(min_bytes).is_none_or(|end| end > obj_data.len()) {
+        return Err("Truncated StaticText pair table".to_string());
+    }
     let mut dict = HashMap::with_capacity(count);
     for _ in 0..count {
-        let k = read_aligned_string(obj_data, &mut p);
-        let v = read_aligned_string(obj_data, &mut p);
+        let k = read_aligned_string(obj_data, &mut p)?;
+        let v = read_aligned_string(obj_data, &mut p)?;
         dict.insert(k, v);
     }
-    dict
+    Ok(dict)
 }
 
 pub fn patch_static_text_pairs(
     jp_obj_data: &[u8],
     replacements: &HashMap<String, String>,
-) -> (Vec<u8>, usize, usize) {
+) -> Result<(Vec<u8>, usize, usize), String> {
     let mut p = 28usize;
-    let _ = read_aligned_string(jp_obj_data, &mut p); // m_Name
-    let _ = read_aligned_string(jp_obj_data, &mut p); // version
-    let count_pos = p;
-    let count = read_i32_le(jp_obj_data, p) as usize;
-    p += 4;
+    let _ = read_aligned_string(jp_obj_data, &mut p)?; // m_Name
+    let _ = read_aligned_string(jp_obj_data, &mut p)?; // version
+    let count = usize::try_from(read_i32_le(jp_obj_data, p)?)
+        .map_err(|_| "Negative StaticText pair count".to_string())?;
+    p = p.checked_add(4).ok_or_else(|| "StaticText offset overflow".to_string())?;
+    let min_bytes = count.checked_mul(8).ok_or_else(|| "StaticText count overflow".to_string())?;
+    if p.checked_add(min_bytes).is_none_or(|end| end > jp_obj_data.len()) {
+        return Err("Truncated StaticText pair table".to_string());
+    }
 
     let mut out = Vec::with_capacity(jp_obj_data.len());
-    out.extend_from_slice(&jp_obj_data[..count_pos + 4]);
+    out.extend_from_slice(&jp_obj_data[..p]);
 
     let mut replaced = 0usize;
     for _ in 0..count {
-        let k = read_aligned_string(jp_obj_data, &mut p);
-        let mut v = read_aligned_string(jp_obj_data, &mut p);
+        let k = read_aligned_string(jp_obj_data, &mut p)?;
+        let mut v = read_aligned_string(jp_obj_data, &mut p)?;
         if let Some(new_val) = replacements.get(&k) {
             if new_val != &v {
                 v = new_val.clone();
@@ -458,12 +587,12 @@ pub fn patch_static_text_pairs(
     if p < jp_obj_data.len() {
         out.extend_from_slice(&jp_obj_data[p..]);
     }
-    (out, count, replaced)
+    Ok((out, count, replaced))
 }
 
-pub fn read_text_asset_script(obj_data: &[u8]) -> String {
+pub fn read_text_asset_script(obj_data: &[u8]) -> Result<String, String> {
     let mut p = 0usize;
-    let _ = read_aligned_string(obj_data, &mut p); // m_Name
+    let _ = read_aligned_string(obj_data, &mut p)?; // m_Name
     read_aligned_string(obj_data, &mut p) // m_Script
 }
 
@@ -472,4 +601,92 @@ pub fn build_text_asset(name: &str, new_script: &str) -> Vec<u8> {
     write_aligned_string(&mut out, name);
     write_aligned_string(&mut out, new_script);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_sf_header(file_sz: i64, data_off: i64, extra: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0u8; 48];
+        raw[8..12].copy_from_slice(&22u32.to_be_bytes()); // version 22
+        raw[20..24].copy_from_slice(&16u32.to_be_bytes()); // metadata_size
+        raw[24..32].copy_from_slice(&file_sz.to_be_bytes());
+        raw[32..40].copy_from_slice(&data_off.to_be_bytes());
+        raw.extend_from_slice(extra);
+        raw
+    }
+
+    #[test]
+    fn parse_and_helpers_reject_truncated_negative_and_oob_buffers_without_panic() {
+        // Too short
+        assert!(SerializedFileDoc::parse(Vec::new()).is_err());
+        assert!(SerializedFileDoc::parse(vec![0u8; 32]).is_err());
+
+        // Unterminated unityVersion string
+        let mut extra_unterm = vec![b'2'; 32];
+        let total = (48 + extra_unterm.len()) as i64;
+        let unterminated = make_sf_header(total, 48, &extra_unterm);
+        assert!(SerializedFileDoc::parse(unterminated).is_err());
+
+        // Negative type_count
+        extra_unterm.clear();
+        extra_unterm.extend_from_slice(b"2022.3\0");
+        extra_unterm.extend_from_slice(&19i32.to_le_bytes()); // targetPlatform
+        extra_unterm.push(0); // enable_type_tree = false
+        extra_unterm.extend_from_slice(&(-1i32).to_le_bytes()); // type_count = -1
+        let total = (48 + extra_unterm.len()) as i64;
+        assert!(SerializedFileDoc::parse(make_sf_header(total, 48, &extra_unterm)).is_err());
+
+        // Huge type_count exceeding remaining bytes
+        let mut extra_huge = Vec::new();
+        extra_huge.extend_from_slice(b"2022.3\0");
+        extra_huge.extend_from_slice(&19i32.to_le_bytes());
+        extra_huge.push(0);
+        extra_huge.extend_from_slice(&50_000i32.to_le_bytes());
+        let total = (48 + extra_huge.len()) as i64;
+        assert!(SerializedFileDoc::parse(make_sf_header(total, 48, &extra_huge)).is_err());
+
+        // Negative type_tree node_count
+        let mut extra_neg_tt = Vec::new();
+        extra_neg_tt.extend_from_slice(b"2022.3\0");
+        extra_neg_tt.extend_from_slice(&19i32.to_le_bytes());
+        extra_neg_tt.push(1); // enable_type_tree = true
+        extra_neg_tt.extend_from_slice(&1i32.to_le_bytes()); // 1 type
+        extra_neg_tt.extend_from_slice(&49i32.to_le_bytes()); // class_id = 49
+        extra_neg_tt.extend_from_slice(&[0u8; 3]); // stripped + scriptTypeIndex
+        extra_neg_tt.extend_from_slice(&[0u8; 16]); // oldTypeHash
+        extra_neg_tt.extend_from_slice(&(-1i32).to_le_bytes()); // node_count = -1
+        extra_neg_tt.extend_from_slice(&0i32.to_le_bytes()); // str_buf_len
+        let total = (48 + extra_neg_tt.len()) as i64;
+        assert!(SerializedFileDoc::parse(make_sf_header(total, 48, &extra_neg_tt)).is_err());
+
+        // OOB object byte_start/byte_size
+        let mut extra_oob_obj = Vec::new();
+        extra_oob_obj.extend_from_slice(b"2022.3\0");
+        extra_oob_obj.extend_from_slice(&19i32.to_le_bytes());
+        extra_oob_obj.push(0);
+        extra_oob_obj.extend_from_slice(&1i32.to_le_bytes()); // 1 type
+        extra_oob_obj.extend_from_slice(&49i32.to_le_bytes());
+        extra_oob_obj.extend_from_slice(&[0u8; 19]);
+        extra_oob_obj.extend_from_slice(&1i32.to_le_bytes()); // 1 obj
+        while (48 + extra_oob_obj.len()) & 3 != 0 {
+            extra_oob_obj.push(0);
+        }
+        extra_oob_obj.extend_from_slice(&1i64.to_le_bytes()); // path_id
+        extra_oob_obj.extend_from_slice(&0i64.to_le_bytes()); // byte_start
+        extra_oob_obj.extend_from_slice(&9999u32.to_le_bytes()); // byte_size OOB
+        extra_oob_obj.extend_from_slice(&0i32.to_le_bytes()); // type_id
+        let total = (48 + extra_oob_obj.len()) as i64;
+        assert!(SerializedFileDoc::parse(make_sf_header(total, total, &extra_oob_obj)).is_err());
+
+        // Aligned string / object helpers reject truncated and negative-length inputs
+        assert!(read_text_asset_script(&[]).is_err());
+        assert!(read_text_asset_script(&(-4i32).to_le_bytes()).is_err());
+        assert!(read_static_text_pairs(&[0u8; 16]).is_err());
+        assert!(patch_static_text_pairs(&[0u8; 16], &HashMap::new()).is_err());
+        assert!(replace_font_data(&[0u8; 16], b"ttf").is_err());
+        assert!(clear_tmp_character_table(&[0u8; 16]).is_err());
+        assert!(patch_tmp_face_info(&[0u8; 16], &FontMetricsOverride { scale: Some(1.0), ..Default::default() }).is_err());
+    }
 }
