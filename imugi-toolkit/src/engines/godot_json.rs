@@ -192,6 +192,7 @@ pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
         executable_name: String::new(),
         file_count: files.len(),
         summary: format!("{label} ({csv_n} CSV, {json_n} JSON file(s))"),
+        ..Default::default()
     })
 }
 

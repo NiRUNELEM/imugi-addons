@@ -210,7 +210,7 @@ pub fn compress_block_hc(src: &[u8]) -> Vec<u8> {
             continue;
         }
 
-        if ip + 1 <= mf_limit && best_len < 64 {
+        if ip < mf_limit && best_len < 64 {
             let (next_len, next_pos) = find_best_match(src, &head, &chain, match_limit, ip + 1);
             if next_pos >= 0 && next_len > best_len + 1 {
                 ip += 1;

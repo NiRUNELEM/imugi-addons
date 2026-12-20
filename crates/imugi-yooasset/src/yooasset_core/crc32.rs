@@ -19,8 +19,8 @@ struct GF2Mat {
 impl GF2Mat {
     fn identity() -> Self {
         let mut cols = [0u32; 32];
-        for i in 0..32 {
-            cols[i] = 1u32 << i;
+        for (i, col) in cols.iter_mut().enumerate() {
+            *col = 1u32 << i;
         }
         Self { cols }
     }
@@ -63,12 +63,12 @@ fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut t = [[0u32; 256]; 8];
-        for i in 0..256 {
+        for (i, slot) in t[0].iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = (c >> 1) ^ if (c & 1) != 0 { POLY } else { 0 };
             }
-            t[0][i] = c;
+            *slot = c;
         }
         for s in 1..8 {
             for i in 0..256 {
@@ -78,9 +78,9 @@ fn tables() -> &'static Tables {
         }
 
         let mut step_cols = [0u32; 32];
-        for i in 0..32 {
+        for (i, slot) in step_cols.iter_mut().enumerate() {
             let state = 1u32 << i;
-            step_cols[i] = (state >> 8) ^ t[0][(state & 0xFF) as usize];
+            *slot = (state >> 8) ^ t[0][(state & 0xFF) as usize];
         }
         let step_matrix = GF2Mat { cols: step_cols };
 
@@ -193,45 +193,41 @@ fn apply_cols(cols: &[u32; 32], mut v: u32) -> u32 {
 
 pub fn solve_linear32(mat_cols: &[u32; 32], rhs: u32) -> Option<u32> {
     let mut rows = [0u64; 32];
-    for r in 0..32 {
+    for (r, row_slot) in rows.iter_mut().enumerate() {
         let mut mask = 0u64;
-        for c in 0..32 {
-            if ((mat_cols[c] >> r) & 1) != 0 {
+        for (c, &col_val) in mat_cols.iter().enumerate() {
+            if ((col_val >> r) & 1) != 0 {
                 mask |= 1u64 << c;
             }
         }
         if ((rhs >> r) & 1) != 0 {
             mask |= 1u64 << 32;
         }
-        rows[r] = mask;
+        *row_slot = mask;
     }
 
     let mut where_col = [-1i32; 32];
     let mut row = 0usize;
-    for col in 0..32 {
+    for (col, where_slot) in where_col.iter_mut().enumerate() {
         let bit = 1u64 << col;
-        let mut piv = None;
-        for r in row..32 {
-            if (rows[r] & bit) != 0 {
-                piv = Some(r);
-                break;
-            }
-        }
+        let piv = rows[row..]
+            .iter()
+            .position(|&rw| (rw & bit) != 0)
+            .map(|rel| row + rel);
         let Some(piv_r) = piv else { continue };
         rows.swap(row, piv_r);
         let piv_row = rows[row];
-        for r in 0..32 {
-            if r != row && (rows[r] & bit) != 0 {
-                rows[r] ^= piv_row;
+        for (r, rw) in rows.iter_mut().enumerate() {
+            if r != row && (*rw & bit) != 0 {
+                *rw ^= piv_row;
             }
         }
-        where_col[col] = row as i32;
+        *where_slot = row as i32;
         row += 1;
     }
 
     let mut x = 0u32;
-    for col in 0..32 {
-        let w = where_col[col];
+    for (col, &w) in where_col.iter().enumerate() {
         if w >= 0 && ((rows[w as usize] >> 32) & 1) != 0 {
             x |= 1u32 << col;
         }

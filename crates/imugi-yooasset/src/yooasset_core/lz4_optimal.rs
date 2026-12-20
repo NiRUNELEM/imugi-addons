@@ -213,16 +213,16 @@ pub fn compress_block_optimal(src: &[u8]) -> Vec<u8> {
         let mut best_l = rem;
 
         let m_max = mf_limit.min(i + 270);
-        for m in i..=m_max {
-            let cm = cost_match[m];
-            if cm >= INF / 2 {
-                continue;
-            }
-            let lit = m - i;
-            let c = 1 + extra_bytes(lit) + lit + (cm as usize);
-            if c < best_c {
-                best_c = c;
-                best_l = lit;
+        if let Some(window) = cost_match.get(i..=m_max) {
+            for (lit, &cm) in window.iter().enumerate() {
+                if cm >= INF / 2 {
+                    continue;
+                }
+                let c = 1 + extra_bytes(lit) + lit + (cm as usize);
+                if c < best_c {
+                    best_c = c;
+                    best_l = lit;
+                }
             }
         }
 

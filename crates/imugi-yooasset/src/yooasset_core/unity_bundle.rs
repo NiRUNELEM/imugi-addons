@@ -610,7 +610,7 @@ pub fn repack_fixed_slot_opts(
     };
 
     let build_and_pack = |optimal: bool| -> Result<Option<Vec<u8>>, String> {
-        let block_count = (total_len + block_size - 1) / block_size;
+        let block_count = total_len.div_ceil(block_size);
         let mut comp_blocks = Vec::with_capacity(block_count);
         let mut block_entries = Vec::with_capacity(block_count);
         let use_unitycn = bundle.enc_header.len() == 70;
@@ -771,7 +771,7 @@ pub fn repack_flexible(
         Cow::Owned(buf)
     };
 
-    let block_count = (total_len + block_size - 1) / block_size;
+    let block_count = total_len.div_ceil(block_size);
     let mut comp_blocks = Vec::with_capacity(block_count);
     let mut block_entries = Vec::with_capacity(block_count);
     let use_unitycn = bundle.enc_header.len() == 70;

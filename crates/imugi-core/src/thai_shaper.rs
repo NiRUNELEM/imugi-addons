@@ -24,16 +24,11 @@
 use icu_segmenter::options::{LineBreakOptions, WordBreakInvariantOptions};
 use icu_segmenter::{LineSegmenter, WordSegmenter};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShapingMode {
     FixedSlot,
+    #[default]
     FlexibleSlot,
-}
-
-impl Default for ShapingMode {
-    fn default() -> Self {
-        Self::FlexibleSlot
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -408,10 +403,7 @@ fn can_insert_zwsp_at(span: &str, b: usize, no_break_ranges: &[(usize, usize)]) 
             _ => {}
         }
     }
-    if is_closing_punct(next) || is_opening_punct(prev) {
-        return false;
-    }
-    true
+    !(is_closing_punct(next) || is_opening_punct(prev))
 }
 
 /// Splits text into `(slice, is_protected)` spans so RichText tags, `<actionkey>` blocks,
@@ -561,7 +553,9 @@ fn starts_with_short_unit(after: &str) -> bool {
         "ใบ", "ชุด", "จุด", "วัน", "ปี", "รอบ", "ดวง", "ลูก", "ต้น", "ดอก", "ผล", "คู่",
         "กอง", "ทีม", "บท", "ตอน", "ข้อ", "ชม.", "กม.", "ซม.", "มม.", "กก.", "ม.", "วิ",
     ];
-    let first_ch = after.chars().next().unwrap();
+    let Some(first_ch) = after.chars().next() else {
+        return false;
+    };
     if !is_thai(first_ch) {
         return false;
     }
