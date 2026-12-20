@@ -363,8 +363,7 @@ pub fn run_migrate(
             }
             None => {
                 rep.untranslated_delta += 1;
-                if source_changed {
-                    let prev = prev_opt.unwrap();
+                if let Some(prev) = prev_opt.filter(|_| source_changed) {
                     rep.changed_source += 1;
                     let prev_src = Some(prev.source.clone());
                     let prev_tgt = (!prev.target.trim().is_empty()).then(|| prev.target.clone());
@@ -535,10 +534,8 @@ pub fn run_merge(
     crate::schema::write_json_atomic(master_path, &master)?;
     if let Some(ep) = errors_path {
         if !err_lines.is_empty() {
-            if let Some(p) = ep.parent() {
-                if !p.as_os_str().is_empty() { let _ = fs::create_dir_all(p); }
-            }
-            let _ = fs::write(ep, err_lines.join("\n") + "\n");
+            let err_payload = err_lines.join("\n") + "\n";
+            crate::schema::write_bytes_atomic(ep, err_payload.as_bytes())?;
         }
     }
     Ok(rep)

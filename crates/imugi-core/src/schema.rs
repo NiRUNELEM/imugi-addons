@@ -31,6 +31,12 @@ pub struct ProbeResult {
     pub executable_name: String,
     pub file_count: usize,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_time: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub package_versions: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -308,5 +314,42 @@ mod tests {
         assert!(!sib.exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn probe_result_extended_fields_are_backward_compatible() {
+        let legacy_json = r#"{
+            "detected": true,
+            "engine": "yooasset_v231",
+            "recommended_driver": "addon",
+            "game_version": "3330236",
+            "executable_name": "Game.exe",
+            "file_count": 1,
+            "summary": "Legacy"
+        }"#;
+        let parsed: ProbeResult = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.detected);
+        assert_eq!(parsed.game_version, "3330236");
+        assert_eq!(parsed.stream_version, None);
+        assert_eq!(parsed.build_time, None);
+        assert!(parsed.package_versions.is_empty());
+
+        let serialized_min = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_min.contains("stream_version"));
+        assert!(!serialized_min.contains("build_time"));
+        assert!(!serialized_min.contains("package_versions"));
+
+        let mut extended = parsed;
+        extended.stream_version = Some("35381908".into());
+        extended.build_time = Some("2026-12-17T23:34:23Z".into());
+        extended.package_versions.insert("default_package".into(), "3538223".into());
+        let serialized_ext = serde_json::to_string(&extended).unwrap();
+        let roundtrip: ProbeResult = serde_json::from_str(&serialized_ext).unwrap();
+        assert_eq!(roundtrip.stream_version.as_deref(), Some("35381908"));
+        assert_eq!(roundtrip.build_time.as_deref(), Some("2026-12-17T23:34:23Z"));
+        assert_eq!(
+            roundtrip.package_versions.get("default_package").map(String::as_str),
+            Some("3538223")
+        );
     }
 }

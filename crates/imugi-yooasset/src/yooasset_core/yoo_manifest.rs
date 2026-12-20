@@ -1,6 +1,8 @@
 use super::vstring_pool::VStringPool;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 fn is_single_normal_segment(seg: &str) -> bool {
     if seg.is_empty()
@@ -59,6 +61,15 @@ pub struct YooPackEntry {
     pub uid: u32,
     pub crc: u32,
     pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YooManifestHeader {
+    pub format: String,
+    pub pipeline: String,
+    pub package_name: String,
+    pub version: String,
+    pub note: String,
 }
 
 #[allow(dead_code)]
@@ -128,7 +139,7 @@ impl<'a> Cursor<'a> {
             .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u16".to_string())?;
         self.pos = end;
-        Ok(u16::from_le_bytes(s.try_into().unwrap()))
+        Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, String> {
@@ -138,7 +149,7 @@ impl<'a> Cursor<'a> {
             .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u32".to_string())?;
         self.pos = end;
-        Ok(u32::from_le_bytes(s.try_into().unwrap()))
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
     fn read_i32(&mut self) -> Result<i32, String> {
@@ -170,7 +181,9 @@ impl<'a> Cursor<'a> {
             .get(self.pos..end)
             .ok_or_else(|| "Unexpected EOF reading u64".to_string())?;
         self.pos = end;
-        Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
     }
 
     fn read_i64(&mut self) -> Result<i64, String> {
@@ -198,6 +211,183 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn parse_header_from_cursor(c: &mut Cursor<'_>) -> Result<YooManifestHeader, String> {
+    let magic = c.read_u32()?;
+    if magic != MAGIC {
+        return Err(format!("Invalid YooAsset manifest magic: 0x{magic:08x}"));
+    }
+
+    let format = c.read_str()?;
+    c.skip(3)?; // flags
+    c.skip(8)?; // name_style + bundle_type
+    let pipeline = c.read_str()?;
+    let package_name = c.read_str()?;
+    let version = c.read_str()?;
+    let note = c.read_str()?;
+
+    Ok(YooManifestHeader {
+        format,
+        pipeline,
+        package_name,
+        version,
+        note,
+    })
+}
+
+pub fn parse_manifest_header(raw: &[u8]) -> Result<YooManifestHeader, String> {
+    let mut c = Cursor::new(raw);
+    parse_header_from_cursor(&mut c)
+}
+
+fn read_up_to(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Fast (<1 ms) OOY0 header-only reader: reads ~256 bytes from the front of a `.bytes`
+/// manifest instead of loading multi-megabyte manifest bodies into memory.
+pub fn read_manifest_header_only(path: &Path) -> Result<YooManifestHeader, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut stack_buf = [0u8; 256];
+    let n = read_up_to(&mut file, &mut stack_buf)
+        .map_err(|e| format!("Failed to read header of {}: {e}", path.display()))?;
+    match parse_manifest_header(&stack_buf[..n]) {
+        Ok(hdr) => Ok(hdr),
+        Err(first_err) if n == stack_buf.len() => {
+            // Bounded 4 KiB fallback for unusually long header strings.
+            let mut ext = Vec::with_capacity(4096);
+            ext.extend_from_slice(&stack_buf[..n]);
+            let mut rest = [0u8; 4096 - 256];
+            let m = read_up_to(&mut file, &mut rest)
+                .map_err(|e| format!("Failed to read extended header of {}: {e}", path.display()))?;
+            ext.extend_from_slice(&rest[..m]);
+            parse_manifest_header(&ext).map_err(|_| first_err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u8) -> u8 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(y: i64, m: u8, d: u8) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let mp = if m > 2 { (m - 3) as u64 } else { (m + 9) as u64 };
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u8, u8) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u8, d as u8)
+}
+
+/// Parses a YooAsset header `note` timestamp (`YYYY/MM/DD HH:MM:SS` or ISO-like
+/// `YYYY-MM-DD[T ]HH:MM:SS[Z]`) into Unix epoch seconds (UTC).
+pub fn parse_note_timestamp_secs(note: &str) -> Option<u64> {
+    let trimmed = note.trim().trim_end_matches(['Z', 'z']);
+    let (date_str, time_str) = trimmed
+        .split_once(' ')
+        .or_else(|| trimmed.split_once('T'))
+        .or_else(|| trimmed.split_once('t'))?;
+    let date_parts: Vec<&str> = date_str.split(['/', '-']).collect();
+    let time_parts: Vec<&str> = time_str.trim().split(':').collect();
+    if date_parts.len() != 3 || time_parts.len() != 3 {
+        return None;
+    }
+    let year: i64 = date_parts[0].parse().ok()?;
+    let month: u8 = date_parts[1].parse().ok()?;
+    let day: u8 = date_parts[2].parse().ok()?;
+    let hour: u8 = time_parts[0].parse().ok()?;
+    let minute: u8 = time_parts[1].parse().ok()?;
+    let sec_str = time_parts[2].split('.').next()?;
+    let second: u8 = sec_str.parse().ok()?;
+
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    u64::try_from(secs).ok()
+}
+
+pub fn format_unix_secs_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn file_mtime_key(path: &Path) -> Option<(u64, u32)> {
+    let dur = fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
+}
+
+/// Returns `(from_note, epoch_secs, iso8601_utc)` preferring the parsed OOY0 header note
+/// timestamp and falling back to the file's modification time.
+pub fn manifest_build_time_utc(note: &str, path: &Path) -> Option<(bool, u64, String)> {
+    if let Some(secs) = parse_note_timestamp_secs(note) {
+        return Some((true, secs, format_unix_secs_iso8601(secs)));
+    }
+    let (secs, _) = file_mtime_key(path)?;
+    Some((false, secs, format_unix_secs_iso8601(secs)))
+}
+
 impl YooManifest {
     pub fn parse_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -206,18 +396,14 @@ impl YooManifest {
 
     pub fn parse(raw: &[u8]) -> Result<Self, String> {
         let mut c = Cursor::new(raw);
-        let magic = c.read_u32()?;
-        if magic != MAGIC {
-            return Err(format!("Invalid YooAsset manifest magic: 0x{magic:08x}"));
-        }
-
-        let format = c.read_str()?;
-        c.skip(3)?; // flags
-        c.skip(8)?; // name_style + bundle_type
-        let pipeline = c.read_str()?;
-        let package_name = c.read_str()?;
-        let version = c.read_str()?;
-        let note = c.read_str()?;
+        let hdr = parse_header_from_cursor(&mut c)?;
+        let YooManifestHeader {
+            format,
+            pipeline,
+            package_name,
+            version,
+            note,
+        } = hdr;
 
         let asset_count = c.read_count("asset", 24)?;
         let mut assets = Vec::with_capacity(asset_count);
@@ -576,8 +762,7 @@ impl YooManifest {
 fn find_highest_version_manifest(dir: &Path, package_name: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     let prefix = format!("0release_{package_name}_");
-    let mut best_ver: Option<u64> = None;
-    let mut best_path: Option<PathBuf> = None;
+    let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
@@ -587,15 +772,28 @@ fn find_highest_version_manifest(dir: &Path, package_name: &str) -> Option<PathB
         if let Some(rest) = name.strip_prefix(&prefix) {
             if let Some(ver_str) = rest.strip_suffix(".bytes") {
                 if let Ok(ver) = ver_str.parse::<u64>() {
-                    if best_ver.map_or(true, |b| ver > b) {
-                        best_ver = Some(ver);
-                        best_path = Some(path);
-                    }
+                    candidates.push((path, ver));
                 }
             }
         }
     }
-    best_path
+
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().map(|(p, _)| p);
+    }
+
+    // Rank candidates by OOY0 header note build timestamp -> file mtime -> numeric u64 fallback.
+    // Prevents an older 8-digit hotfix (e.g. 35381908) from outranking a newer 7-digit build (3540000).
+    candidates
+        .into_iter()
+        .max_by_key(|(path, ver)| {
+            let note_ts = read_manifest_header_only(path)
+                .ok()
+                .and_then(|h| parse_note_timestamp_secs(&h.note));
+            let mtime = file_mtime_key(path);
+            (note_ts, mtime, *ver)
+        })
+        .map(|(p, _)| p)
 }
 
 /// Self-contained RFC 1321 MD5 returning lowercase 32-char hex (used for YooAsset `.hash` files).
@@ -631,10 +829,10 @@ pub fn md5_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_le_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (j, word) in chunk.chunks_exact(4).enumerate() {
-            m[j] = u32::from_le_bytes(word.try_into().unwrap());
+        for (j, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[j] = u32::from_le_bytes(*word);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -807,5 +1005,101 @@ mod tests {
         assert!(YooManifest::find_latest_update_manifest_path(dummy_dir, r"..\escape").is_none());
         assert!(YooManifest::find_builtin_manifest_path(dummy_dir, r"C:\Windows\foo").is_none());
         assert!(YooManifest::resolve_pack_file_path(dummy_dir, "pkg", r"..\evil.r", true).is_none());
+    }
+
+    fn build_ooy0_header(package_name: &str, version: &str, note: &str) -> Vec<u8> {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&MAGIC.to_le_bytes());
+        push_str(&mut raw, "2.3.1");
+        raw.extend_from_slice(&[0u8; 11]);
+        push_str(&mut raw, "RawFileBuildPipeline");
+        push_str(&mut raw, package_name);
+        push_str(&mut raw, version);
+        push_str(&mut raw, note);
+        raw
+    }
+
+    #[test]
+    fn read_manifest_header_only_parses_prefix_without_reading_body() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_yoo_hdr_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mf_path = tmp.join("0release_default_package_3538223.bytes");
+        let mut bytes = build_ooy0_header("default_package", "3538223", "2026/12/17 22:22:39");
+        // Append large garbage body (would fail full YooManifest::parse, proving header-only read).
+        bytes.extend(std::iter::repeat_n(0xFFu8, 64 * 1024));
+        fs::write(&mf_path, &bytes).unwrap();
+
+        let hdr = read_manifest_header_only(&mf_path).unwrap();
+        assert_eq!(hdr.format, "2.3.1");
+        assert_eq!(hdr.pipeline, "RawFileBuildPipeline");
+        assert_eq!(hdr.package_name, "default_package");
+        assert_eq!(hdr.version, "3538223");
+        assert_eq!(hdr.note, "2026/12/17 22:22:39");
+
+        let secs = parse_note_timestamp_secs(&hdr.note).unwrap();
+        assert_eq!(format_unix_secs_iso8601(secs), "2026-12-17T22:22:39Z");
+
+        // Leap year validation and invalid date rejection
+        let leap = parse_note_timestamp_secs("2024/02/29 12:34:56").unwrap();
+        assert_eq!(format_unix_secs_iso8601(leap), "2024-02-29T12:34:56Z");
+        assert!(parse_note_timestamp_secs("2025/02/29 12:34:56").is_none());
+        assert!(parse_note_timestamp_secs("").is_none());
+
+        // Bad magic rejected cleanly
+        let bad_path = tmp.join("bad.bytes");
+        fs::write(&bad_path, b"NOPE1234").unwrap();
+        assert!(read_manifest_header_only(&bad_path).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_highest_version_manifest_prefers_newer_7digit_over_older_8digit_by_note_timestamp() {
+        let ns = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_yoo_rank_{ns}"));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Older 8-digit hotfix (35381908) vs newer 7-digit mainline build (3540000).
+        // Write 3540000 first so even filesystem mtime favors 35381908; OOY0 note must still win.
+        let newer_7digit = tmp.join("0release_raw_base_package_3540000.bytes");
+        let older_8digit = tmp.join("0release_raw_base_package_35381908.bytes");
+        fs::write(
+            &newer_7digit,
+            build_ooy0_header("raw_base_package", "3540000", "2026/12/18 10:00:00"),
+        )
+        .unwrap();
+        fs::write(
+            &older_8digit,
+            build_ooy0_header("raw_base_package", "35381908", "2026/12/17 23:34:23"),
+        )
+        .unwrap();
+
+        let best = find_highest_version_manifest(&tmp, "raw_base_package").unwrap();
+        assert_eq!(best, newer_7digit);
+
+        // When notes are empty and timestamps are absent, numeric fallback still works.
+        let tmp_num = tmp.join("numeric_fallback");
+        fs::create_dir_all(&tmp_num).unwrap();
+        let a = tmp_num.join("0release_raw_base_package_35381908.bytes");
+        let b = tmp_num.join("0release_raw_base_package_3540000.bytes");
+        fs::write(&b, build_ooy0_header("raw_base_package", "3540000", "")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        fs::write(&a, build_ooy0_header("raw_base_package", "35381908", "")).unwrap();
+        let best_mtime = find_highest_version_manifest(&tmp_num, "raw_base_package").unwrap();
+        assert_eq!(best_mtime, a);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

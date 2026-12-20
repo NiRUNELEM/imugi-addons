@@ -23,6 +23,7 @@ pub fn probe_auto(game_dir: &Path) -> ProbeResult {
             executable_name: String::new(),
             file_count: 0,
             summary: format!("Folder not found: {}", game_dir.display()),
+            ..Default::default()
         };
     }
     #[cfg(feature = "yooasset")]
@@ -47,6 +48,7 @@ pub fn probe_auto(game_dir: &Path) -> ProbeResult {
         } else {
             "No supported engine files detected (expected RPG Maker MV/MZ or Godot CSV/JSON)".into()
         },
+        ..Default::default()
     }
 }
 

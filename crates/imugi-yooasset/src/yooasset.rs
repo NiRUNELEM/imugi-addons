@@ -1,7 +1,10 @@
 use crate::yooasset_core::{
     crc32, csv_lang, language_table, mmap_codec, serialized_file, unity_bundle,
     vstring_pool::{self, VStringPool},
-    yoo_manifest::{BundleManifestUpdate, PackManifestUpdate, YooManifest},
+    yoo_manifest::{
+        manifest_build_time_utc, read_manifest_header_only, BundleManifestUpdate,
+        PackManifestUpdate, YooManifest,
+    },
 };
 use imugi_core::schema::{OriginEntry, ProbeResult};
 use imugi_core::thai_shaper;
@@ -379,18 +382,63 @@ pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
 pub fn probe_with_config(game_dir: &Path, driver_config: Option<&Path>) -> Option<ProbeResult> {
     let cfg = YooAssetConfig::load_optional(driver_config).ok()?;
     let (data_dir, exe, _) = locate_unity_data_dir(game_dir, cfg.data_dir_name.as_deref())?;
-    let mf_path = find_manifest(&data_dir, &cfg.vstring_package).ok()?;
-    let ver = YooManifest::parse_file(&mf_path)
-        .map(|m| m.version)
-        .unwrap_or_else(|_| "unknown".into());
+    let vstring_path = find_manifest(&data_dir, &cfg.vstring_package).ok()?;
+
+    let mut package_versions = BTreeMap::new();
+    let mut best_build_time: Option<(bool, u64, String)> = None;
+    let mut consider_bt = |cand: Option<(bool, u64, String)>| {
+        if let Some((from_note, secs, iso)) = cand {
+            let replace = best_build_time
+                .as_ref()
+                .is_none_or(|(cur_note, cur_secs, _)| (from_note, secs) > (*cur_note, *cur_secs));
+            if replace {
+                best_build_time = Some((from_note, secs, iso));
+            }
+        }
+    };
+
+    let ver = match read_manifest_header_only(&vstring_path) {
+        Ok(hdr) => {
+            consider_bt(manifest_build_time_utc(&hdr.note, &vstring_path));
+            if !hdr.version.is_empty() {
+                package_versions.insert(cfg.vstring_package.clone(), hdr.version.clone());
+                hdr.version
+            } else {
+                "unknown".into()
+            }
+        }
+        Err(_) => {
+            consider_bt(manifest_build_time_utc("", &vstring_path));
+            "unknown".into()
+        }
+    };
+
+    let mut probe_optional_pkg = |pkg: &str| -> Option<String> {
+        let mf_path = find_manifest(&data_dir, pkg).ok()?;
+        let hdr = read_manifest_header_only(&mf_path).ok()?;
+        consider_bt(manifest_build_time_utc(&hdr.note, &mf_path));
+        if hdr.version.is_empty() {
+            return None;
+        }
+        package_versions.insert(pkg.to_string(), hdr.version.clone());
+        Some(hdr.version)
+    };
+
+    let stream_version = probe_optional_pkg(&cfg.table_package);
+    let _ = probe_optional_pkg(&cfg.default_package);
+
+    let file_count = package_versions.len().max(1);
     Some(ProbeResult {
         detected: true,
         engine: "yooasset_v231".into(),
         recommended_driver: "addon".into(),
         game_version: ver.clone(),
         executable_name: exe.clone(),
-        file_count: 1,
+        file_count,
         summary: format!("Unity YooAsset 2.3.1 ({exe} · Build {ver})"),
+        stream_version,
+        build_time: best_build_time.map(|(_, _, iso)| iso),
+        package_versions,
     })
 }
 
@@ -495,8 +543,9 @@ fn resolve_table_lang_key<'a>(
         }
     }
     if lang_tables.len() == 1 {
-        let (k, v) = lang_tables.iter().next().unwrap();
-        return Ok((k.as_str(), v));
+        if let Some((k, v)) = lang_tables.iter().next() {
+            return Ok((k.as_str(), v));
+        }
     }
     let avail: Vec<&str> = lang_tables.keys().map(String::as_str).collect();
     Err(format!("Language '{want}' not found in table_data.bytes (available: {avail:?})"))
@@ -2218,8 +2267,10 @@ mod tests {
                 safe_stage_path(&tmp, bad).is_err(),
                 "safe_stage_path must reject '{bad}'"
             );
-            let mut cfg_keys = YooAssetConfig::default();
-            cfg_keys.mmap_keys_file = Some(bad.to_string());
+            let cfg_keys = YooAssetConfig {
+                mmap_keys_file: Some(bad.to_string()),
+                ..Default::default()
+            };
             assert!(
                 resolve_explicit_keys_path(&cfg_keys, &[&tmp]).is_err(),
                 "resolve_explicit_keys_path must reject '{bad}'"
@@ -2278,6 +2329,73 @@ mod tests {
                 let _ = fs::remove_dir(&junction_dir);
             }
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn probe_with_config_populates_multi_package_versions_and_handles_7digit_tiebreak() {
+        fn make_header(pkg: &str, ver: &str, note: &str) -> Vec<u8> {
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&0x0059_4F4Fu32.to_le_bytes());
+            push_str(&mut raw, "2.3.1");
+            raw.extend_from_slice(&[0u8; 11]);
+            push_str(&mut raw, "RawFileBuildPipeline");
+            push_str(&mut raw, pkg);
+            push_str(&mut raw, ver);
+            push_str(&mut raw, note);
+            raw
+        }
+
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("imugi_yoo_probe_{ns}"));
+        let data_dir = tmp.join("SampleGame_Data");
+        for pkg in ["raw_base_package", "raw_streaming_package", "default_package"] {
+            fs::create_dir_all(data_dir.join(".res").join(pkg).join("ManifestFiles")).unwrap();
+        }
+
+        // Older 8-digit hotfix + newer 7-digit mainline in raw_base_package.
+        fs::write(
+            data_dir.join(".res/raw_base_package/ManifestFiles/0release_raw_base_package_35381908.bytes"),
+            make_header("raw_base_package", "35381908", "2026/12/17 23:34:23"),
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join(".res/raw_base_package/ManifestFiles/0release_raw_base_package_3540000.bytes"),
+            make_header("raw_base_package", "3540000", "2026/12/18 08:15:00"),
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join(".res/raw_streaming_package/ManifestFiles/0release_raw_streaming_package_35381908.bytes"),
+            make_header("raw_streaming_package", "35381908", "2026/12/17 23:30:08"),
+        )
+        .unwrap();
+        let mut big_default = make_header("default_package", "3538223", "2026/12/17 22:22:39");
+        big_default.extend(std::iter::repeat_n(0xAAu8, 8192));
+        fs::write(
+            data_dir.join(".res/default_package/ManifestFiles/0release_default_package_3538223.bytes"),
+            &big_default,
+        )
+        .unwrap();
+
+        let res = probe_with_config(&tmp, None).expect("must probe YooAsset game");
+        assert!(res.detected);
+        assert_eq!(res.engine, "yooasset_v231");
+        assert_eq!(res.executable_name, "SampleGame.exe");
+        assert_eq!(res.game_version, "3540000");
+        assert_eq!(res.stream_version.as_deref(), Some("35381908"));
+        assert_eq!(res.build_time.as_deref(), Some("2026-12-18T08:15:00Z"));
+        assert_eq!(res.file_count, 3);
+        assert_eq!(res.package_versions.get("raw_base_package").map(String::as_str), Some("3540000"));
+        assert_eq!(res.package_versions.get("raw_streaming_package").map(String::as_str), Some("35381908"));
+        assert_eq!(res.package_versions.get("default_package").map(String::as_str), Some("3538223"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

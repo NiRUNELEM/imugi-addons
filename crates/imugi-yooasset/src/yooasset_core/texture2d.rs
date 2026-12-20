@@ -40,7 +40,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
 
 fn read_aligned_string(data: &[u8], p: &mut usize) -> Result<String, String> {
     let len = read_i32_le(data, *p)?;
-    if len < 0 || len > 16 * 1024 * 1024 {
+    if !(0..=16 * 1024 * 1024).contains(&len) {
         return Err(format!("Invalid Texture2D string length: {len}"));
     }
     let len = len as usize;
@@ -70,7 +70,7 @@ pub fn expected_mip_chain_bytes(width: u32, height: u32, format: i32, mip_count:
     for _ in 0..mip_count {
         let sz = match format {
             FMT_RGBA32 => w * h * 4,
-            FMT_DXT5 | FMT_BC7 => ((w + 3) / 4) * ((h + 3) / 4) * 16,
+            FMT_DXT5 | FMT_BC7 => w.div_ceil(4) * h.div_ceil(4) * 16,
             other => return Err(format!("Unsupported Texture2D format {other} (supported: RGBA32=4, DXT5=12, BC7=25)")),
         };
         total = total.checked_add(sz).ok_or_else(|| "Texture2D size overflow".to_string())?;
@@ -392,10 +392,10 @@ fn decode_dxt5_block(src: &[u8], out: &mut [[u8; 4]; 16]) {
         }
     }
     let c_bits = u32::from_le_bytes([src[12], src[13], src[14], src[15]]);
-    for i in 0..16 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let ci = ((c_bits >> (i * 2)) & 3) as usize;
         let ai = ((a_bits >> (i * 3)) & 7) as usize;
-        out[i] = [c_pal[ci][0], c_pal[ci][1], c_pal[ci][2], a_pal[ai]];
+        *slot = [c_pal[ci][0], c_pal[ci][1], c_pal[ci][2], a_pal[ai]];
     }
 }
 
@@ -422,11 +422,11 @@ fn decode_bc7_block(src: &[u8], out: &mut [[u8; 4]; 16]) {
             ep0[c] = (ep0[c] << 1) | p0;
             ep1[c] = (ep1[c] << 1) | p1;
         }
-        for i in 0..16 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let idx = if i == 0 { read(3) } else { read(4) } as usize;
             let w = W4[idx];
             for c in 0..4 {
-                out[i][c] = (((64 - w) * ep0[c] + w * ep1[c] + 32) >> 6) as u8;
+                slot[c] = (((64 - w) * ep0[c] + w * ep1[c] + 32) >> 6) as u8;
             }
         }
     } else {
@@ -444,8 +444,8 @@ fn encode_mip(rgba: &[u8], w: usize, h: usize, format: i32) -> Result<Vec<u8>, S
     if format != FMT_DXT5 && format != FMT_BC7 {
         return Err(format!("Unsupported Texture2D format {format}"));
     }
-    let bw = (w + 3) / 4;
-    let bh = (h + 3) / 4;
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
     let mut out = Vec::with_capacity(bw * bh * 16);
     for by in 0..bh {
         for bx in 0..bw {
@@ -513,8 +513,8 @@ pub fn decode_to_rgba(width: u32, height: u32, format: i32, data: &[u8]) -> Resu
     if format != FMT_DXT5 && format != FMT_BC7 {
         return Err(format!("Unsupported Texture2D decode format {format}"));
     }
-    let bw = (w + 3) / 4;
-    let bh = (h + 3) / 4;
+    let bw = w.div_ceil(4);
+    let bh = h.div_ceil(4);
     if data.len() < bw * bh * 16 {
         return Err("Compressed texture data too short".into());
     }
@@ -555,7 +555,7 @@ pub fn load_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
@@ -569,7 +569,7 @@ pub fn load_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out

@@ -76,6 +76,7 @@ pub fn probe(game_dir: &Path) -> Option<ProbeResult> {
         executable_name: find_first_exe(game_dir),
         file_count: files.len(),
         summary: format!("{flavor} '{title}' ({} JSON files in {prefix}/)", files.len()),
+        ..Default::default()
     })
 }
 

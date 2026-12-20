@@ -145,12 +145,13 @@ pub fn extract_textures(
             if let Some(ap) = pool.get_string(a.path_key) {
                 let low = ap.to_ascii_lowercase();
                 let is_img = low.ends_with(".png") || low.ends_with(".tga") || low.ends_with(".psd");
-                if is_img && (filter_low.is_empty() || low.contains(&filter_low)) {
-                    if !matched_paths.iter().any(|x| x.eq_ignore_ascii_case(&ap)) {
-                        matched_paths.push(ap);
-                        if limit > 0 && matched_paths.len() >= limit {
-                            break;
-                        }
+                if is_img
+                    && (filter_low.is_empty() || low.contains(&filter_low))
+                    && !matched_paths.iter().any(|x| x.eq_ignore_ascii_case(&ap))
+                {
+                    matched_paths.push(ap);
+                    if limit > 0 && matched_paths.len() >= limit {
+                        break;
                     }
                 }
             }
@@ -247,7 +248,7 @@ mod tests {
         assert!(load_recipes(&dir).is_err());
 
         // Write a valid 4x4 PNG and test against an 8x8 Texture2D -> must fail
-        texture2d::save_png_rgba(&dir.join("textures").join("a.png"), 4, 4, &vec![255u8; 4 * 4 * 4]).unwrap();
+        texture2d::save_png_rgba(&dir.join("textures").join("a.png"), 4, 4, &[255u8; 4 * 4 * 4]).unwrap();
         fs::write(
             dir.join("textures.json"),
             r#"{"textures":[{"asset_path":"Assets/a.png","png":"textures/a.png"}]}"#,

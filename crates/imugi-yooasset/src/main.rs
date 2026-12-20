@@ -21,6 +21,7 @@ fn probe_yooasset(game_dir: &Path, driver_config: Option<&Path>) -> ProbeResult 
             executable_name: String::new(),
             file_count: 0,
             summary: format!("Folder not found: {}", game_dir.display()),
+            ..Default::default()
         };
     }
     if let Some(res) = yooasset::probe_with_config(game_dir, driver_config) {
@@ -34,6 +35,7 @@ fn probe_yooasset(game_dir: &Path, driver_config: Option<&Path>) -> ProbeResult 
         executable_name: String::new(),
         file_count: 0,
         summary: "No YooAsset 2.3.1 package manifests detected".into(),
+        ..Default::default()
     }
 }
 

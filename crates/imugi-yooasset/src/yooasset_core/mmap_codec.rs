@@ -111,8 +111,7 @@ fn recover_block_mode(
     for j in 0..KEY_TABLE_SIZE {
         let mut best_b = 0u8;
         let mut best_c = 0u16;
-        for b in 0..256 {
-            let c = counts[j][b];
+        for (b, &c) in counts[j].iter().enumerate() {
             if c > best_c {
                 best_c = c;
                 best_b = b as u8;
@@ -247,7 +246,7 @@ pub fn configure_for_game_dir(
             data_dir.display()
         ));
     }
-    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    cands.sort_by_key(|c| std::cmp::Reverse(c.0));
     let mut last_err = String::new();
     for (_, pack_path) in cands.into_iter().take(6) {
         match recover_keys_from_pack_file(&pack_path) {
@@ -421,7 +420,7 @@ mod tests {
         raw[4..8].copy_from_slice(&4112u32.to_le_bytes());
         for i in HEADER_SIZE..total {
             let period_idx = i / PERIOD;
-            let plain = if (i + period_idx) % 4 == 0 {
+            let plain = if (i + period_idx).is_multiple_of(4) {
                 ((i.wrapping_mul(17) ^ period_idx.wrapping_mul(53)) & 0xFF) as u8
             } else {
                 0u8

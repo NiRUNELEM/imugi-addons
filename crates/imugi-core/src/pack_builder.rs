@@ -118,12 +118,14 @@ where
         if let Some(master_dir) = args.master_path.parent() {
             let en_fb = master_dir.join("static_ui_en_fallback.json");
             if en_fb.is_file() {
-                let _ = fs::copy(&en_fb, pack_sub.join("static_ui_en_fallback.json"));
+                fs::copy(&en_fb, pack_sub.join("static_ui_en_fallback.json"))
+                    .map_err(|e| format!("Copy static_ui_en_fallback.json failed: {e}"))?;
             }
             for ext in ["webp", "png", "jpg"] {
                 let ico = master_dir.join(format!("icon.{ext}"));
                 if ico.is_file() {
-                    let _ = fs::copy(&ico, pack_sub.join(format!("icon.{ext}")));
+                    fs::copy(&ico, pack_sub.join(format!("icon.{ext}")))
+                        .map_err(|e| format!("Copy icon.{ext} failed: {e}"))?;
                     break;
                 }
             }
